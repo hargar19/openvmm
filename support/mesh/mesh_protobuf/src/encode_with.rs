@@ -70,12 +70,14 @@ impl<T, U: From<T>> EncodeAs<T, U> {
         Self(Inner::Unencoded(t))
     }
 
+    /// Converts the wrapped `T` to `U`, once; later calls return the same
+    /// `U`, so a message can be sized more than once before it is encoded.
     fn encode(&mut self) -> &mut U {
-        match core::mem::replace(&mut self.0, Inner::Invalid) {
-            Inner::Unencoded(t) => {
-                self.0 = Inner::Encoded(t.into());
+        if matches!(self.0, Inner::Unencoded(_)) {
+            match core::mem::replace(&mut self.0, Inner::Invalid) {
+                Inner::Unencoded(t) => self.0 = Inner::Encoded(t.into()),
+                _ => unreachable!(),
             }
-            _ => unreachable!("already encoded"),
         }
         match &mut self.0 {
             Inner::Encoded(u) => u,

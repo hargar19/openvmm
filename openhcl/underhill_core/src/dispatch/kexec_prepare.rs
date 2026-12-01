@@ -115,7 +115,6 @@ pub(super) struct SidecarRecordTarget {
 
 #[derive(Debug)]
 pub(super) struct StagedKexec {
-    pub online_cpus: String,
     pub sidecar_record: Option<SidecarRecordTarget>,
 }
 
@@ -136,7 +135,6 @@ pub(super) fn prepare_kexec(
     );
     let record = boot_record(boot_dt, sidecar.as_ref().map(|sidecar| &sidecar.regions))?;
     let plan = sidecar.as_ref().map(|sidecar| &*sidecar.plan);
-    let online_cpus = online_cpu_mask()?;
     let kernel =
         stage_kernel(&payload, plan, &record).context("failed to stage servicing kernel")?;
     let initrd = stage_file(&payload.initrd, "openhcl-kexec-initrd")
@@ -147,7 +145,6 @@ pub(super) fn prepare_kexec(
     kexec_sys::kexec_file_load(kernel.as_raw_fd(), initrd.as_raw_fd(), c"", 0)
         .context("kexec_file_load failed")?;
     Ok(StagedKexec {
-        online_cpus,
         sidecar_record: sidecar.map(|sidecar| SidecarRecordTarget {
             gpa: sidecar.record_gpa,
             cpu_count: sidecar.plan.cpu_count,
@@ -271,13 +268,6 @@ fn plan_sidecar() -> anyhow::Result<Option<sidecar_plan::SidecarStaging>> {
         Err(err) => return Err(err).context("failed to read device tree"),
     };
     sidecar_plan::plan(&fdt).context("failed to plan kexec sidecar")
-}
-
-pub(super) fn online_cpu_mask() -> anyhow::Result<String> {
-    Ok(std::fs::read_to_string("/sys/devices/system/cpu/online")
-        .context("failed to read online CPU mask")?
-        .trim()
-        .to_owned())
 }
 
 fn stage_file(data: &[u8], name: &str) -> anyhow::Result<File> {

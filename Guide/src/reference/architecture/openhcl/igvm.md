@@ -236,16 +236,29 @@ The transition reuses the existing persisted-state
 memory for the successor's userspace restore; it does not package that state
 into a newly built initrd.
 
-The servicing state lives in the upper half of the persisted protobuf range,
-after a `[magic, length]` record. The protobuf range keeps its existing memory
-type, and the persisted state header keeps its original layout, so host-driven
-servicing still works in both directions with versions that predate kexec:
-they read only the topology protobuf at the start of the range. A cold boot
-reserves a 64-page persisted state region. A host-driven restart from an older
-version, which reserved 20 pages, grows the region to 64 pages when the added
-pages were plain VTL2 RAM. Staging refuses kexec, before the VM stops, if the
-servicing area is smaller than a cold boot provides. Writing the servicing
-state fails rather than overwrite the topology protobuf.
+A record in the upper half of the persisted protobuf range says where the
+servicing state is. The protobuf range keeps its existing memory type, and the
+persisted state header keeps its original layout, so host-driven servicing
+still works in both directions with versions that predate kexec: they read
+only the topology protobuf at the start of the range. A cold boot reserves a
+64-page persisted state region. A host-driven restart from an older version,
+which reserved 20 pages, grows the region to 64 pages when the added pages
+were plain VTL2 RAM.
+
+The state itself normally goes in VTL2 private pool pages, which the record
+lists with a CRC32 of the state. Linux never uses pool memory and kexec never
+places its segments there, so the pages survive the restart and the state is
+bounded only by free pool memory. The pages are allocated after the pool's own
+state is saved, so the successor's DMA manager treats them as free; it reads
+the state before it creates that manager, and checks that every listed page is
+in the pool. Without a pool, or without room in it, the state follows the
+record inline, which limits it to the rest of that half of the protobuf range.
+
+Room for the state is reserved after save and before devices shut down, sized
+from the encoded state plus a margin for the timings and log flush result
+added afterwards. If neither the pool nor the inline area has room, or the
+topology protobuf reaches the record, the VM resumes and the staged kernel is
+unloaded.
 
 The old host save notification still follows the normal host-driven restart
 path. Its `enable_kexec` bit is retained for wire compatibility but ignored.

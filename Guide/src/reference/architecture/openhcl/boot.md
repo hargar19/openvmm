@@ -135,7 +135,7 @@ after the blackout endpoint has been captured.
 |---|---|
 | `stop` | Blackout start through completion of VM stop, including its logging. |
 | `save` | Full save, including emulation platform, state units, drivers, VMBus client, and compatibility fixups. |
-| `shutdown` | Persist boot information and finish concurrent PCI, MANA, and NVMe shutdown. |
+| `shutdown` | Persist boot information, reserve room for the kexec servicing state (kexec only), and finish concurrent PCI, MANA, and NVMe shutdown. |
 | `flush` | Log-flush request and completion, including surrounding orchestration. |
 | `handoff` (host only) | Flush completion through the next bootloader's start checkpoint. Split into `state_send` and `host_restart` when the predecessor recorded the host's ack. |
 | `state_send` (host only) | Flush completion through the host's acknowledgement of the saved state: serialization and GET transfer. |
@@ -169,7 +169,7 @@ after the blackout endpoint has been captured.
 
 After kexec, the composite bootstrap runs the boot shim instead of the
 host. The outgoing instance stores the reboot request time after the
-persisted servicing state. The bootstrap reports its entry and Linux handoff
+persisted servicing state record. The bootstrap reports its entry and Linux handoff
 times as the device tree boot times, and logs the same `shim steps:` line
 without `initrd_crc`, which staging checks before VM stop. Compare the sum
 of the kexec handoff phases with the sum of host servicing's `handoff`,

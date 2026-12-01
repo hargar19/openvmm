@@ -381,6 +381,18 @@ where
     protobuf::Encoder::new(message).encode().0
 }
 
+/// Returns the length of `message` encoded with its default encoding, without
+/// encoding it.
+///
+/// Sizing can convert fields to their encoded form, as [`EncodeAs`] does, after
+/// which those fields can only be encoded, not read.
+pub fn encoded_len<T: DefaultEncoding>(message: &mut T) -> usize
+where
+    T::Encoding: MessageEncode<T, NoResources>,
+{
+    protobuf::encoded_len::<T, T::Encoding, NoResources>(message)
+}
+
 /// Decodes a message with its default encoding.
 pub fn decode<'a, T: DefaultEncoding>(data: &'a [u8]) -> Result<T>
 where
@@ -713,6 +725,80 @@ mod tests {
         T::Encoding: FieldEncode<T, NoResources> + for<'a> FieldDecode<'a, T, NoResources>,
     {
         assert_roundtrips((t,), expect);
+    }
+
+    #[test]
+    fn test_encoded_len_matches_encode() {
+        #[derive(Protobuf, Default)]
+        struct Inner {
+            a: u64,
+            b: Option<String>,
+        }
+
+        #[derive(Protobuf, Default)]
+        struct Outer {
+            inner: Option<Inner>,
+            items: Vec<Inner>,
+            data: Vec<u8>,
+        }
+
+        let mut message = Outer {
+            inner: Some(Inner {
+                a: u64::MAX,
+                b: Some("x".repeat(200)),
+            }),
+            items: (0..50)
+                .map(|a| Inner {
+                    a,
+                    b: (a % 2 == 0).then(|| "y".repeat(a as usize)),
+                })
+                .collect(),
+            data: vec![7; 300],
+        };
+        let len = super::encoded_len(&mut message);
+        assert_eq!(len, encode(message).len());
+        assert_eq!(super::encoded_len(&mut Outer::default()), 0);
+    }
+
+    #[test]
+    fn test_encoded_len_then_encode_with_encode_as() {
+        #[derive(Debug, PartialEq)]
+        struct Celsius(i64);
+
+        #[derive(Protobuf)]
+        struct CelsiusEncoded {
+            degrees: i64,
+        }
+
+        impl From<Celsius> for CelsiusEncoded {
+            fn from(value: Celsius) -> Self {
+                Self { degrees: value.0 }
+            }
+        }
+
+        impl From<CelsiusEncoded> for Celsius {
+            fn from(value: CelsiusEncoded) -> Self {
+                Self(value.degrees)
+            }
+        }
+
+        #[derive(Protobuf)]
+        struct Reading {
+            temperature: crate::EncodeAs<Celsius, CelsiusEncoded>,
+            count: u32,
+        }
+
+        let mut message = Reading {
+            temperature: Celsius(-40).into(),
+            count: 3,
+        };
+        let len = super::encoded_len(&mut message);
+        assert_eq!(len, super::encoded_len(&mut message));
+        let encoded = encode(message);
+        assert_eq!(len, encoded.len());
+        let decoded: Reading = decode(&encoded).unwrap();
+        assert_eq!(*decoded.temperature, Celsius(-40));
+        assert_eq!(decoded.count, 3);
     }
 
     #[test]

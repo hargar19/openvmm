@@ -520,7 +520,8 @@ impl LoadedVm {
                         tracelimit::warn_ratelimited!(CVM_ALLOWED, %correlation_id, "ignoring servicing during shutdown");
                         Ok(())
                     } else {
-                        self.handle_guest_driven_servicing(message).await
+                        self.handle_guest_driven_servicing(message, threadpool.current_driver())
+                            .await
                     };
                     self.get_client
                         .finish_guest_driven_servicing(correlation_id)
@@ -648,6 +649,7 @@ impl LoadedVm {
                 deadline,
                 capabilities_flags,
                 &mut devices_shutdown,
+                None,
             )
             .await
         {
@@ -704,6 +706,7 @@ impl LoadedVm {
     async fn handle_guest_driven_servicing(
         &mut self,
         request: GuestDrivenServicingRequest,
+        driver: &underhill_threadpool::ThreadpoolDriver,
     ) -> anyhow::Result<()> {
         let GuestDrivenServicingRequest {
             correlation_id,
@@ -718,15 +721,11 @@ impl LoadedVm {
             return Ok(());
         }
 
-        let parsed_boot = self.runtime_params.parsed_openhcl_boot();
-        let staged =
-            crate::loader::vtl2_config::check_kexec_servicing_area(parsed_boot).and_then(|()| {
-                kexec_prepare::prepare_kexec(
-                    &igvm_data,
-                    self.partition.sidecar_enabled(),
-                    parsed_boot,
-                )
-            });
+        let staged = kexec_prepare::prepare_kexec(
+            &igvm_data,
+            self.partition.sidecar_enabled(),
+            self.runtime_params.parsed_openhcl_boot(),
+        );
         drop(igvm_data);
         let staged = match staged {
             Ok(staged) => staged,
@@ -739,6 +738,7 @@ impl LoadedVm {
         tracing::debug!(CVM_ALLOWED, %correlation_id, "incoming IGVM staged before VM stop");
 
         let mut devices_shutdown = false;
+        let mut storage = None;
         let nvme_keep_alive = self.nvme_keep_alive.clone();
         let mana_keep_alive = self.mana_keep_alive.clone();
         let deadline = std::time::Instant::now() + Duration::from_secs(200);
@@ -749,11 +749,13 @@ impl LoadedVm {
                 SaveGuestVtl2StateFlags::new()
                     .with_enable_nvme_keepalive(self.nvme_keep_alive.is_enabled()),
                 &mut devices_shutdown,
+                Some(&mut storage),
             )
             .await;
         let state = match result {
             Ok(state) => state,
             Err(err) => {
+                drop(storage);
                 if let Err(unload_err) = kexec_sys::kexec_file_unload() {
                     tracing::error!(CVM_ALLOWED, error = %unload_err, "failed to unload staged kernel");
                     return Err(err.context("failed to cancel staged kexec"));
@@ -769,6 +771,7 @@ impl LoadedVm {
                 return Ok(());
             }
         };
+        let storage = storage.expect("kexec state storage is reserved before devices shut down");
         let sidecar_record = staged.sidecar_record.as_ref().map(|target| {
             kexec_prepare::sidecar_record(
                 target,
@@ -778,12 +781,16 @@ impl LoadedVm {
             )
         });
         let state_buf = mesh::payload::encode(state);
-        let result = self.kexec_after_servicing(
-            correlation_id,
-            &state_buf,
-            &staged,
-            sidecar_record.as_ref(),
-        );
+        let result = self
+            .kexec_after_servicing(
+                correlation_id,
+                &state_buf,
+                &staged,
+                &storage,
+                sidecar_record.as_ref(),
+                driver,
+            )
+            .await;
         if let Err(err) = kexec_sys::kexec_file_unload() {
             tracing::error!(CVM_ALLOWED, error = %err, "failed to unload kernel after kexec failure");
         }
@@ -795,15 +802,17 @@ impl LoadedVm {
         result
     }
 
-    fn kexec_after_servicing(
+    async fn kexec_after_servicing(
         &self,
         correlation_id: Guid,
         state_buf: &[u8],
         staged: &kexec_prepare::StagedKexec,
+        storage: &crate::loader::vtl2_config::KexecStateStorage,
         sidecar_record: Option<&loader_defs::kexec::SidecarRecord>,
+        driver: &underhill_threadpool::ThreadpoolDriver,
     ) -> anyhow::Result<()> {
-        let parsed = self.runtime_params.parsed_openhcl_boot();
-        crate::loader::vtl2_config::write_servicing_state_to_persisted(parsed, state_buf)
+        storage
+            .write(state_buf)
             .context("failed to persist servicing state for kexec")?;
         if let Some((target, record)) = staged.sidecar_record.as_ref().zip(sidecar_record) {
             crate::loader::vtl2_config::write_reserved_vtl2_memory(
@@ -812,27 +821,18 @@ impl LoadedVm {
             )
             .context("failed to write kexec sidecar record")?;
         }
-        self.partition
-            .prepare_sidecar_for_kexec()
+        self.prepare_sidecar_for_kexec(driver)
+            .await
             .context("sidecar is not ready for kexec")?;
-        let staged_online_cpus = &staged.online_cpus;
-        let result = (|| {
-            let current_online_cpus = kexec_prepare::online_cpu_mask()?;
-            anyhow::ensure!(
-                current_online_cpus == *staged_online_cpus,
-                "CPU ownership changed after kexec staging: {staged_online_cpus} -> {current_online_cpus}"
-            );
-            tracing::debug!(CVM_ALLOWED, %correlation_id, saved_state_len = state_buf.len(), "triggering guest-driven kexec reboot");
-            if let Err(err) = crate::loader::vtl2_config::write_kexec_trigger_time(
-                parsed,
-                state_buf.len(),
-                || self.partition.reference_time(),
-            ) {
-                tracelimit::warn_ratelimited!(CVM_ALLOWED, %correlation_id, error = %format!("{err:#}"),
-                    "failed to record kexec trigger time");
-            }
-            Err(anyhow::Error::from(kexec_sys::kexec_reboot()).context("kexec reboot failed"))
-        })();
+        tracing::debug!(CVM_ALLOWED, %correlation_id, saved_state_len = state_buf.len(), "triggering guest-driven kexec reboot");
+        if let Err(err) =
+            storage.write_trigger_time(state_buf.len(), || self.partition.reference_time())
+        {
+            tracelimit::warn_ratelimited!(CVM_ALLOWED, %correlation_id, error = %format!("{err:#}"),
+                "failed to record kexec trigger time");
+        }
+        let result =
+            Err(anyhow::Error::from(kexec_sys::kexec_reboot()).context("kexec reboot failed"));
         if let Err(cancel_err) = self.partition.cancel_sidecar_kexec() {
             tracing::error!(
                 CVM_ALLOWED,
@@ -844,12 +844,47 @@ impl LoadedVm {
         result
     }
 
+    /// Prepares the sidecar for kexec, retrying briefly while it reports
+    /// `EBUSY`: VP completions it has not yet processed leave it busy until
+    /// its wait loop runs.
+    async fn prepare_sidecar_for_kexec(
+        &self,
+        driver: &underhill_threadpool::ThreadpoolDriver,
+    ) -> anyhow::Result<()> {
+        const RETRY_INTERVAL: Duration = Duration::from_millis(1);
+        const MAX_RETRIES: u32 = 50;
+
+        let mut timer = pal_async::timer::PolledTimer::new(driver);
+        let mut retries = 0;
+        loop {
+            let err = match self.partition.prepare_sidecar_for_kexec() {
+                Ok(()) => return Ok(()),
+                Err(err) => err,
+            };
+            let busy = std::error::Error::source(&err)
+                .and_then(|source| source.downcast_ref::<std::io::Error>())
+                .and_then(|err| err.raw_os_error())
+                == Some(libc::EBUSY);
+            if !busy || retries == MAX_RETRIES {
+                return Err(err.into());
+            }
+            retries += 1;
+            timer.sleep(RETRY_INTERVAL).await;
+        }
+    }
+
+    /// Stops and saves the VM, then shuts down devices.
+    ///
+    /// For guest-driven kexec, `kexec_storage` receives room for the encoded
+    /// state, reserved before devices shut down so that a failure leaves the
+    /// VM able to resume.
     async fn handle_servicing_inner(
         &mut self,
         correlation_id: Guid,
         deadline: std::time::Instant,
         capabilities_flags: SaveGuestVtl2StateFlags,
         devices_shutdown: &mut bool,
+        mut kexec_storage: Option<&mut Option<crate::loader::vtl2_config::KexecStateStorage>>,
     ) -> anyhow::Result<ServicingState> {
         if self.isolation.is_isolated() {
             anyhow::bail!("Servicing is not yet supported for isolated VMs");
@@ -981,6 +1016,19 @@ impl LoadedVm {
             )
             .context("failed to write persisted info")?;
 
+            if let Some(storage) = kexec_storage.as_deref_mut() {
+                let max_len = mesh::payload::encoded_len(&mut state)
+                    + crate::loader::vtl2_config::POST_SHUTDOWN_HEADROOM;
+                *storage = Some(
+                    crate::loader::vtl2_config::KexecStateStorage::reserve(
+                        self.runtime_params.parsed_openhcl_boot(),
+                        &self.dma_manager,
+                        max_len,
+                    )
+                    .context("no room for the kexec servicing state")?,
+                );
+            }
+
             *devices_shutdown = true;
             let (r, (), ()) = (shutdown_pci, shutdown_mana, shutdown_nvme).join().await;
             r?;
@@ -1027,7 +1075,7 @@ impl LoadedVm {
                 .map_err(anyhow::Error::from)
                 .and_then(|x| x.map_err(anyhow::Error::from))
                 .err()
-                .map(|err| format!("{err:#}"));
+                .map(|err| truncate_on_char_boundary(format!("{err:#}"), FLUSH_LOGS_ERROR_MAX_LEN));
 
             servicing::FlushLogsResult {
                 duration_us: now.elapsed().as_micros() as u64,
@@ -1344,6 +1392,57 @@ impl LoadedVm {
         }
 
         Ok(())
+    }
+}
+
+/// Most bytes of log flush error text saved with the servicing state. It is
+/// added after devices shut down, so it must fit the room kexec reserves
+/// beforehand.
+const FLUSH_LOGS_ERROR_MAX_LEN: usize = 1024;
+const _: () =
+    assert!(FLUSH_LOGS_ERROR_MAX_LEN + 512 <= crate::loader::vtl2_config::POST_SHUTDOWN_HEADROOM);
+
+/// Truncates `s` to at most `max_len` bytes without splitting a character.
+fn truncate_on_char_boundary(mut s: String, max_len: usize) -> String {
+    if s.len() > max_len {
+        let mut end = max_len;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FLUSH_LOGS_ERROR_MAX_LEN;
+    use super::truncate_on_char_boundary;
+    use crate::loader::vtl2_config::POST_SHUTDOWN_HEADROOM;
+    use crate::servicing::FlushLogsResult;
+    use crate::servicing::ServicingTimings;
+    use test_with_tracing::test;
+
+    #[test]
+    fn post_shutdown_state_fits_kexec_headroom() {
+        let error = truncate_on_char_boundary(
+            "\u{20ac}".repeat(FLUSH_LOGS_ERROR_MAX_LEN),
+            FLUSH_LOGS_ERROR_MAX_LEN,
+        );
+        assert_eq!(error.len(), FLUSH_LOGS_ERROR_MAX_LEN - 1);
+        let flush = mesh::payload::encode(FlushLogsResult {
+            duration_us: u64::MAX,
+            error: Some(error),
+        });
+        let timings = mesh::payload::encode(ServicingTimings {
+            stop_complete: u64::MAX,
+            save_complete: u64::MAX,
+            shutdown_complete: u64::MAX,
+            flush_complete: u64::MAX,
+        });
+        // Allow for the field tags and length prefixes of both values, and the
+        // longer length prefixes of the messages that enclose them.
+        assert!(flush.len() + timings.len() + 64 <= POST_SHUTDOWN_HEADROOM);
     }
 }
 

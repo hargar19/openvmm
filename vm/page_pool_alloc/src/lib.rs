@@ -364,6 +364,37 @@ impl Inspect for PagePoolState {
     }
 }
 
+impl PagePoolState {
+    /// Frees the slot at `index`, merging it with free slots that continue it
+    /// in both page frames and mapping, so freed pages can be allocated
+    /// contiguously again.
+    fn free_slot(&mut self, index: usize) {
+        let continues = |slot: &Slot, next: &Slot| {
+            slot.base_pfn + slot.size_pages == next.base_pfn
+                && slot.mapping_offset + (slot.size_pages * PAGE_SIZE) as usize
+                    == next.mapping_offset
+        };
+        let mut slot = self.slots.swap_remove(index);
+        slot.state = SlotState::Free;
+        if let Some(next) = self
+            .slots
+            .iter()
+            .position(|next| next.state == SlotState::Free && continues(&slot, next))
+        {
+            slot.size_pages += self.slots.swap_remove(next).size_pages;
+        }
+        if let Some(previous) = self
+            .slots
+            .iter_mut()
+            .find(|previous| previous.state == SlotState::Free && continues(previous, &slot))
+        {
+            previous.size_pages += slot.size_pages;
+        } else {
+            self.slots.push(slot);
+        }
+    }
+}
+
 /// A handle for a page pool allocation. When dropped, the allocation is
 /// freed.
 #[derive(Debug)]
@@ -411,10 +442,10 @@ impl Drop for PagePoolHandle {
     fn drop(&mut self) {
         let mut inner = self.inner.state.lock();
 
-        let slot = inner
+        let index = inner
             .slots
-            .iter_mut()
-            .find(|slot| {
+            .iter()
+            .position(|slot| {
                 if matches!(slot.state, SlotState::Allocated { .. }) {
                     slot.base_pfn == self.base_pfn && slot.size_pages == self.size_pages
                 } else {
@@ -423,8 +454,8 @@ impl Drop for PagePoolHandle {
             })
             .expect("must find allocation");
 
-        assert_eq!(slot.mapping_offset, self.mapping_offset);
-        slot.state = SlotState::Free;
+        assert_eq!(inner.slots[index].mapping_offset, self.mapping_offset);
+        inner.free_slot(index);
     }
 }
 
@@ -958,7 +989,38 @@ mod test {
         drop(a2);
 
         let inner = alloc.inner.state.lock();
-        assert_eq!(inner.slots.len(), 2);
+        assert_eq!(inner.slots.len(), 1);
+    }
+
+    #[test]
+    fn test_freed_pages_merge() {
+        let pool = PagePool::new(
+            &[
+                MemoryRange::from_4k_gpn_range(10..18),
+                MemoryRange::from_4k_gpn_range(30..34),
+            ],
+            big_test_mapper(),
+        )
+        .unwrap();
+        let alloc = pool.allocator("test".into()).unwrap();
+
+        let mut pages = (0..12)
+            .map(|i| Some(alloc.alloc(1.try_into().unwrap(), format!("{i}")).unwrap()))
+            .collect::<Vec<_>>();
+        assert!(alloc.alloc(1.try_into().unwrap(), "full".into()).is_err());
+        // Free in an order that merges with the previous slot, the next one,
+        // and both.
+        for i in [3, 1, 2, 0, 7, 5, 4, 6, 9, 11, 10, 8] {
+            drop(pages[i].take());
+        }
+        assert_eq!(alloc.inner.state.lock().slots.len(), 2);
+
+        // Pages that are not contiguous in page frames never merge.
+        let whole = alloc.alloc(8.try_into().unwrap(), "low".into()).unwrap();
+        assert_eq!(whole.base_pfn, 10);
+        assert!(alloc.alloc(5.try_into().unwrap(), "high".into()).is_err());
+        let high = alloc.alloc(4.try_into().unwrap(), "high".into()).unwrap();
+        assert_eq!(high.base_pfn, 30);
     }
 
     #[test]

@@ -888,6 +888,14 @@ impl<'a> PackedReader<'a> {
     }
 }
 
+/// Computes the encoded length of `message` with encoding `E`, without
+/// encoding it.
+pub fn encoded_len<T, E: MessageEncode<T, R>, R>(message: &mut T) -> usize {
+    let mut state = SizeState::new();
+    E::compute_message_size(message, MessageSizer::new(&mut state));
+    state.message_sizes[0].len
+}
+
 /// An encoder for a single message of type `T`, using the messaging encoding
 /// `E`.
 pub struct Encoder<T, E, R> {

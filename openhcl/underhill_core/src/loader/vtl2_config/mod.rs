@@ -36,6 +36,15 @@ use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
+mod kexec_state;
+
+pub use kexec_state::KexecStateStorage;
+pub use kexec_state::POST_SHUTDOWN_HEADROOM;
+pub use kexec_state::PersistedStateToZero;
+pub use kexec_state::clear_servicing_state_from_persisted;
+pub use kexec_state::invalidate_persisted_servicing_state;
+pub use kexec_state::read_servicing_state_from_persisted;
+
 /// Structure that holds parameters provided at runtime. Some are read from the
 /// guest address space, and others from openhcl_boot provided via devicetree.
 #[derive(Debug, Inspect)]
@@ -308,38 +317,6 @@ pub fn write_persisted_info(
     Ok(())
 }
 
-/// Identifies kexec servicing state at the start of the servicing area.
-const SERVICING_STATE_MAGIC: u64 = u64::from_le_bytes(*b"OHCLSVC1");
-
-/// Length of the `[magic, payload_len]` record that precedes the servicing
-/// state payload in the servicing area.
-const SERVICING_STATE_RECORD_LEN: u64 = 16;
-
-/// Bytes of the servicing area available for the payload.
-fn servicing_state_capacity(area: MemoryRange) -> u64 {
-    area.len().saturating_sub(SERVICING_STATE_RECORD_LEN)
-}
-
-/// The smallest servicing area kexec accepts: the area of the persisted state
-/// region that a cold boot reserves.
-fn min_kexec_servicing_area_len() -> u64 {
-    use loader_defs::shim::PERSISTED_STATE_REGION_SIZE;
-    use loader_defs::shim::kexec_servicing_area_offset;
-
-    let protobuf_region_len = PERSISTED_STATE_REGION_SIZE - HV_PAGE_SIZE;
-    protobuf_region_len - kexec_servicing_area_offset(protobuf_region_len)
-}
-
-/// Checks that `area` is large enough to hold kexec servicing state.
-fn check_kexec_servicing_area_len(area: MemoryRange) -> anyhow::Result<()> {
-    let min_len = min_kexec_servicing_area_len();
-    anyhow::ensure!(
-        area.len() >= min_len,
-        "kexec servicing area {area} is smaller than {min_len:#x} bytes; the persisted state region was not grown on restart"
-    );
-    Ok(())
-}
-
 /// Checks that the `topology_len` byte topology protobuf at the start of
 /// `protobuf_region` ends below `area`.
 fn check_topology_below_area(
@@ -354,74 +331,6 @@ fn check_topology_below_area(
     Ok(())
 }
 
-/// Checks, before the VM stops, that the persisted state region has room for
-/// kexec servicing state.
-pub fn check_kexec_servicing_area(parsed: &ParsedBootDtInfo) -> anyhow::Result<()> {
-    check_kexec_servicing_area_len(parsed.vtl2_persisted_servicing_state)
-}
-
-/// Write servicing state into the kexec servicing area so it can survive a
-/// kexec restart without requiring the host to hold the state.
-///
-/// Must follow [`write_persisted_info`] for the same servicing operation, so
-/// the header describes the topology protobuf the next boot shim reads.
-pub fn write_servicing_state_to_persisted(
-    parsed: &ParsedBootDtInfo,
-    state_buf: &[u8],
-) -> anyhow::Result<()> {
-    use loader_defs::shim::PersistedStateHeader;
-
-    let area = parsed.vtl2_persisted_servicing_state;
-    anyhow::ensure!(
-        state_buf.len() as u64 <= servicing_state_capacity(area),
-        "servicing state ({} bytes) exceeds persisted area ({} bytes)",
-        state_buf.len(),
-        servicing_state_capacity(area),
-    );
-    let header_ranges = [parsed.vtl2_persisted_header];
-    let header: PersistedStateHeader = Vtl2ParamsMap::new(&header_ranges, false)
-        .context("unable to map persisted header")?
-        .read_plain(0)
-        .context("failed to read persisted state header")?;
-    anyhow::ensure!(
-        header.magic == PersistedStateHeader::MAGIC,
-        "persisted state header was not written"
-    );
-    check_topology_below_area(
-        parsed.vtl2_persisted_protobuf_region,
-        area,
-        header.protobuf_payload_len,
-    )?;
-
-    tracing::debug!(
-        CVM_ALLOWED,
-        area = ?area,
-        payload_len = state_buf.len(),
-        "writing servicing state to persisted area"
-    );
-
-    let ranges = [area];
-    let mapping = Vtl2ParamsMap::new_writeable(&ranges)
-        .context("failed to map persisted servicing state area")?;
-    mapping
-        .write_at(SERVICING_STATE_RECORD_LEN as usize, state_buf)
-        .context("failed to write servicing state")?;
-    // Write the record last, so an interrupted write leaves no record.
-    mapping
-        .write_at(
-            0,
-            [SERVICING_STATE_MAGIC, state_buf.len() as u64].as_bytes(),
-        )
-        .context("failed to write servicing state record")?;
-
-    tracing::debug!(
-        CVM_ALLOWED,
-        "persisted servicing state written successfully"
-    );
-
-    Ok(())
-}
-
 /// Write `data` to reserved VTL2 memory that the kernel does not manage.
 pub fn write_reserved_vtl2_memory(gpa: u64, data: &[u8]) -> anyhow::Result<()> {
     let start = gpa & !(HV_PAGE_SIZE - 1);
@@ -430,38 +339,6 @@ pub fn write_reserved_vtl2_memory(gpa: u64, data: &[u8]) -> anyhow::Result<()> {
     Vtl2ParamsMap::new_writeable(&ranges)
         .context("failed to map reserved VTL2 memory")?
         .write_at((gpa - start) as usize, data)
-}
-
-/// Identifies the kexec reboot reference time stored after the servicing state.
-const KEXEC_TRIGGER_MAGIC: u64 = u64::from_le_bytes(*b"OHCLKXTR");
-
-/// Area offsets of the `[magic, reference_time]` kexec trigger record, which
-/// follows a servicing state payload of `payload_len` bytes.
-fn kexec_trigger_range(payload_len: u64) -> std::ops::Range<u64> {
-    let start = (SERVICING_STATE_RECORD_LEN + payload_len).next_multiple_of(8);
-    start..start + 16
-}
-
-/// Store `now()`, sampled after mapping, after a persisted servicing state of
-/// `payload_len` bytes.
-pub fn write_kexec_trigger_time(
-    parsed: &ParsedBootDtInfo,
-    payload_len: usize,
-    now: impl FnOnce() -> u64,
-) -> anyhow::Result<()> {
-    let area = parsed.vtl2_persisted_servicing_state;
-    let trigger = kexec_trigger_range(payload_len as u64);
-    anyhow::ensure!(
-        trigger.end <= area.len(),
-        "no room for the kexec trigger time"
-    );
-    let ranges = [area];
-    let mapping = Vtl2ParamsMap::new_writeable(&ranges)
-        .context("failed to map persisted servicing state area")?;
-    mapping.write_at(
-        trigger.start as usize,
-        [KEXEC_TRIGGER_MAGIC, now()].as_bytes(),
-    )
 }
 
 /// Identifies the host-servicing ack reference time (INSTRUMENTATION only).
@@ -575,143 +452,6 @@ pub fn take_host_ack_time(parsed: &ParsedBootDtInfo) -> anyhow::Result<Option<u6
     }
     mapping.write_at(0, [0u64; 2].as_bytes())?;
     Ok(Some(time))
-}
-
-/// Servicing state left in persisted memory by a kexec predecessor.
-pub struct PersistedServicingState {
-    pub state: Vec<u8>,
-    /// Reference time when the predecessor requested the kexec reboot.
-    pub kexec_trigger_time: Option<u64>,
-    /// Time spent reading the state, for blackout analysis.
-    pub timings: PersistedReadTimings,
-}
-
-/// Durations of the steps that read persisted servicing state.
-#[derive(Debug, Default)]
-pub struct PersistedReadTimings {
-    /// Reading and validating the servicing state record.
-    pub header: std::time::Duration,
-    /// Mapping the servicing state area.
-    pub map: std::time::Duration,
-    /// Copying the payload and trigger time out of the area.
-    pub copy: std::time::Duration,
-}
-
-/// Read servicing state from the kexec servicing area after a kexec restart.
-/// Returns `None` if no servicing state is stored.
-pub fn read_servicing_state_from_persisted(
-    parsed: &ParsedBootDtInfo,
-) -> anyhow::Result<Option<PersistedServicingState>> {
-    let mut timings = PersistedReadTimings::default();
-    let area = parsed.vtl2_persisted_servicing_state;
-
-    let start = std::time::Instant::now();
-    let ranges = [area];
-    let mapping = Vtl2ParamsMap::new_writeable(&ranges)
-        .context("failed to map persisted servicing state area")?;
-    timings.map = start.elapsed();
-
-    let start = std::time::Instant::now();
-    let [magic, payload_len]: [u64; 2] = mapping
-        .read_plain(0)
-        .context("failed to read servicing state record")?;
-    if magic != SERVICING_STATE_MAGIC {
-        tracing::debug!(CVM_ALLOWED, "no persisted servicing state stored");
-        return Ok(None);
-    }
-    anyhow::ensure!(
-        payload_len <= servicing_state_capacity(area),
-        "servicing state payload len {payload_len} exceeds area capacity {}",
-        servicing_state_capacity(area),
-    );
-    tracing::debug!(
-        CVM_ALLOWED,
-        payload_len,
-        "reading servicing state from persisted area"
-    );
-    timings.header = start.elapsed();
-
-    let start = std::time::Instant::now();
-    let mut buf = vec![0u8; payload_len as usize];
-    mapping
-        .read_at(SERVICING_STATE_RECORD_LEN as usize, &mut buf)
-        .context("failed to read servicing state")?;
-
-    let trigger = kexec_trigger_range(payload_len);
-    let kexec_trigger_time = if trigger.end <= area.len() {
-        let [magic, time]: [u64; 2] = mapping
-            .read_plain(trigger.start as usize)
-            .context("failed to read kexec trigger time")?;
-        (magic == KEXEC_TRIGGER_MAGIC).then_some(time)
-    } else {
-        None
-    };
-    timings.copy = start.elapsed();
-
-    Ok(Some(PersistedServicingState {
-        state: buf,
-        kexec_trigger_time,
-        timings,
-    }))
-}
-
-/// Persisted servicing state payload whose record was already invalidated.
-pub struct PersistedStateToZero {
-    region: MemoryRange,
-    len: u64,
-}
-
-impl PersistedStateToZero {
-    /// Zero the stale payload and kexec trigger record.
-    pub fn zero(self) -> anyhow::Result<()> {
-        if self.len == 0 {
-            return Ok(());
-        }
-        let ranges = [self.region];
-        Vtl2ParamsMap::new_writeable(&ranges)
-            .context("failed to map persisted servicing state area")?
-            .write_at(0, &vec![0u8; self.len as usize])
-            .context("failed to zero servicing state area")?;
-        tracing::debug!(CVM_ALLOWED, "zeroed persisted servicing state");
-        Ok(())
-    }
-}
-
-/// Invalidate the servicing state record so the servicing state cannot be
-/// restored again. Zeroing the payload is left to the caller, so it can be
-/// done outside the servicing blackout.
-pub fn invalidate_persisted_servicing_state(
-    parsed: &ParsedBootDtInfo,
-) -> anyhow::Result<PersistedStateToZero> {
-    let area = parsed.vtl2_persisted_servicing_state;
-    let ranges = [area];
-    let mapping = Vtl2ParamsMap::new_writeable(&ranges)
-        .context("failed to map persisted servicing state area")?;
-    let [magic, payload_len]: [u64; 2] = mapping
-        .read_plain(0)
-        .context("failed to read servicing state record")?;
-    // Without a record, the area may hold the end of a large topology
-    // protobuf, so leave it untouched.
-    if magic != SERVICING_STATE_MAGIC {
-        return Ok(PersistedStateToZero {
-            region: area,
-            len: 0,
-        });
-    }
-    mapping.write_at(0, [0u64; 2].as_bytes())?;
-    tracing::debug!(CVM_ALLOWED, "invalidated persisted servicing state");
-
-    let len = if payload_len <= servicing_state_capacity(area) {
-        kexec_trigger_range(payload_len).end.min(area.len())
-    } else {
-        0
-    };
-    Ok(PersistedStateToZero { region: area, len })
-}
-
-/// Clear servicing state after it has been decoded successfully.
-pub fn clear_servicing_state_from_persisted(parsed: &ParsedBootDtInfo) -> anyhow::Result<()> {
-    invalidate_persisted_servicing_state(parsed)?.zero()
 }
 
 /// The host device tree pages at their fixed offset in the VTL2 config region.
@@ -952,59 +692,5 @@ mod inspect_helpers {
                 .iter()
                 .map(|region| (region, inspect::AsDebug(region))), // TODO ??
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::SERVICING_STATE_RECORD_LEN;
-    use super::check_kexec_servicing_area_len;
-    use super::check_topology_below_area;
-    use super::kexec_trigger_range;
-    use super::min_kexec_servicing_area_len;
-    use loader_defs::shim::PERSISTED_STATE_REGION_SIZE;
-    use loader_defs::shim::kexec_servicing_area_offset;
-    use memory_range::MemoryRange;
-    use test_with_tracing::test;
-
-    /// The protobuf range and kexec servicing area of a persisted state
-    /// region of `region_len` bytes, including its header page.
-    fn layout(region_len: u64) -> (MemoryRange, MemoryRange) {
-        let protobuf = MemoryRange::new(0x10_1000..0x10_0000 + region_len);
-        let (_, area) = protobuf.split_at_offset(kexec_servicing_area_offset(protobuf.len()));
-        (protobuf, area)
-    }
-
-    #[test]
-    fn cold_boot_layout_accepts_kexec() {
-        let (_, area) = layout(PERSISTED_STATE_REGION_SIZE);
-        assert_eq!(area.len(), min_kexec_servicing_area_len());
-        check_kexec_servicing_area_len(area).unwrap();
-    }
-
-    #[test]
-    fn older_layout_rejects_kexec() {
-        // The 20-page region of versions that predate kexec.
-        let (_, area) = layout(20 * 0x1000);
-        assert!(check_kexec_servicing_area_len(area).is_err());
-    }
-
-    #[test]
-    fn topology_overlapping_area_is_rejected() {
-        let (protobuf, area) = layout(PERSISTED_STATE_REGION_SIZE);
-        let topology_len = area.start() - protobuf.start();
-        check_topology_below_area(protobuf, area, topology_len).unwrap();
-        assert!(check_topology_below_area(protobuf, area, topology_len + 1).is_err());
-    }
-
-    #[test]
-    fn trigger_record_follows_payload() {
-        assert_eq!(
-            kexec_trigger_range(0),
-            SERVICING_STATE_RECORD_LEN..SERVICING_STATE_RECORD_LEN + 16
-        );
-        let trigger = kexec_trigger_range(5);
-        assert!(trigger.start >= SERVICING_STATE_RECORD_LEN + 5);
-        assert!(trigger.start.is_multiple_of(8));
     }
 }
