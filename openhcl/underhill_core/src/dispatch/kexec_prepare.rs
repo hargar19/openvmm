@@ -200,7 +200,7 @@ fn boot_record(
     let sidecar_image = single(MemoryVtlType::VTL2_SIDECAR_IMAGE)?;
     let reserved = (!boot_dt.vtl2_reserved_range.is_empty()).then_some(boot_dt.vtl2_reserved_range);
     let persisted = MemoryRange::try_new(
-        boot_dt.vtl2_persisted_header.start()..boot_dt.vtl2_persisted_servicing_state.end(),
+        boot_dt.vtl2_persisted_header.start()..boot_dt.vtl2_persisted_protobuf_region.end(),
     )
     .context("invalid persisted state range")?;
     let image = [
@@ -937,7 +937,7 @@ mod tests {
             config_ranges: vec![MemoryRange::new(0xa00_0000..0xa16_9000)],
             vtl2_reserved_range: MemoryRange::new(0xb00_0000..0xb00_4000),
             vtl2_persisted_header: MemoryRange::new(0x800_0000..0x800_1000),
-            vtl2_persisted_protobuf_region: MemoryRange::new(0x800_1000..0x802_0000),
+            vtl2_persisted_protobuf_region: MemoryRange::new(0x800_1000..0x804_0000),
             vtl2_persisted_servicing_state: MemoryRange::new(0x802_0000..0x804_0000),
             accepted_ranges: Vec::new(),
             memory_allocation_mode: bootloader_fdt_parser::MemoryAllocationMode::Host,

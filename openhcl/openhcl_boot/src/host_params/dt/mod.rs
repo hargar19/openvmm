@@ -35,6 +35,7 @@ use hvdef::HV_PAGE_SIZE;
 use igvm_defs::MemoryMapEntryType;
 use loader_defs::paravisor::CommandLinePolicy;
 use loader_defs::shim::MemoryVtlType;
+use loader_defs::shim::PERSISTED_STATE_REGION_SIZE;
 use loader_defs::shim::PersistedStateHeader;
 use memory_range::MemoryRange;
 use memory_range::subtract_ranges;
@@ -706,14 +707,11 @@ fn topology_from_host_dt(
     // Initialize the address space manager with fixed at build time ranges.
     let vtl2_config = vtl2_config_ranges(params);
 
-    // NOTE: Size the region as 64 pages (256KB). This must be large enough to
-    // hold the topology protobuf and the servicing state payload for kexec.
-    // The region is split three ways: header (1 page), topology protobuf
-    // (half remainder), and servicing state (half remainder).
-    const PERSISTED_REGION_SIZE: u64 = 64 * 4096;
+    // Size the persisted region to hold the topology protobuf and, in the
+    // upper half of the protobuf range, guest-driven kexec servicing state.
     let (persisted_state_region, remainder) = params
         .persisted_state
-        .split_at_offset(PERSISTED_REGION_SIZE);
+        .split_at_offset(PERSISTED_STATE_REGION_SIZE);
     log::info!(
         "persisted state region sized to {persisted_state_region:#x?}, remainder {remainder:#x?}"
     );
@@ -766,6 +764,46 @@ fn topology_from_host_dt(
         vtl2_mmio,
         memory_allocation_mode,
     })
+}
+
+/// Returns the persisted state region to restore with, given `saved`, the
+/// header and protobuf range from the previous instance's layout.
+///
+/// Versions that predate kexec reserved a smaller region, with no room for
+/// kexec servicing state. On a host-driven restart, grow such a region to
+/// [`PERSISTED_STATE_REGION_SIZE`] if the added memory stays within the
+/// shim-described persisted state region and was plain VTL2 RAM in the
+/// previous layout. The protobuf range only grows, so the previous topology
+/// stays where its header says it is. A kexec boot keeps the region as is,
+/// since its predecessor may still use memory outside it.
+fn restored_persisted_region(
+    saved: MemoryRange,
+    previous_layout: impl Iterator<Item = (MemoryRange, MemoryVtlType)>,
+    shim_region: MemoryRange,
+    kexec_boot: bool,
+) -> MemoryRange {
+    if kexec_boot || saved.len() >= PERSISTED_STATE_REGION_SIZE {
+        return saved;
+    }
+    let Some(grown) = saved
+        .start()
+        .checked_add(PERSISTED_STATE_REGION_SIZE)
+        .and_then(|end| MemoryRange::try_new(saved.start()..end).ok())
+    else {
+        return saved;
+    };
+    let extension = MemoryRange::new(saved.end()..grown.end());
+    let ram_in_extension: u64 = previous_layout
+        .filter(|(_, typ)| *typ == MemoryVtlType::VTL2_RAM)
+        .map(|(range, _)| range.intersection(&extension).len())
+        .sum();
+    if shim_region.contains(&grown) && ram_in_extension == extension.len() {
+        log::info!("growing persisted state region {saved:#x?} to {grown:#x?}");
+        grown
+    } else {
+        log::info!("keeping persisted state region {saved:#x?}");
+        saved
+    }
 }
 
 /// Read topology from the persisted state region and protobuf payload.
@@ -888,25 +926,24 @@ fn topology_from_persisted_state(
     }
 
     // Merge the persisted state header and protobuf region, and report that as
-    // the persisted region.
-    //
-    // NOTE: We could choose to resize the persisted region at this point, which
-    // we would need to do if we expect the saved state to grow larger.
+    // the persisted region, grown if it came from an older version.
     let persisted_header = partition_memory
         .iter()
         .find(|entry| entry.vtl_type == MemoryVtlType::VTL2_PERSISTED_STATE_HEADER)
         .expect("persisted state header missing");
-    let _persisted_protobuf = partition_memory
+    let persisted_protobuf = partition_memory
         .iter()
         .find(|entry| entry.vtl_type == MemoryVtlType::VTL2_PERSISTED_STATE_PROTOBUF)
         .expect("persisted state protobuf region missing");
-    let persisted_servicing = partition_memory
-        .iter()
-        .find(|entry| entry.vtl_type == MemoryVtlType::VTL2_PERSISTED_SERVICING_STATE)
-        .expect("persisted servicing state region missing");
     assert_eq!(persisted_header.range.end(), protobuf_region.start());
-    let persisted_state_region =
-        MemoryRange::new(persisted_header.range.start()..persisted_servicing.range.end());
+    let persisted_state_region = restored_persisted_region(
+        MemoryRange::new(persisted_header.range.start()..persisted_protobuf.range.end()),
+        partition_memory
+            .iter()
+            .map(|entry| (entry.range, entry.vtl_type)),
+        params.persisted_state,
+        params.kexec_boot,
+    );
 
     let mut address_space_builder = AddressSpaceManagerBuilder::new(
         address_space,
@@ -1212,5 +1249,99 @@ impl PartitionInfo {
         *boot_options = options;
 
         Ok(storage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PERSISTED_STATE_REGION_SIZE;
+    use super::restored_persisted_region;
+    use loader_defs::shim::MemoryVtlType;
+    use memory_range::MemoryRange;
+    use test_with_tracing::test;
+
+    const SHIM_REGION: MemoryRange = MemoryRange::new(0x10_0000..0x30_0000);
+    /// The 20-page region that versions without kexec reserve.
+    const OLD: MemoryRange = MemoryRange::new(0x10_0000..0x11_4000);
+    const GROWN: MemoryRange = MemoryRange::new(0x10_0000..0x10_0000 + PERSISTED_STATE_REGION_SIZE);
+
+    /// An older layout: the header, protobuf, and the rest of the boot shim's
+    /// used range reported as VTL2 RAM.
+    fn old_layout() -> Vec<(MemoryRange, MemoryVtlType)> {
+        vec![
+            (
+                MemoryRange::new(0x10_0000..0x10_1000),
+                MemoryVtlType::VTL2_PERSISTED_STATE_HEADER,
+            ),
+            (
+                MemoryRange::new(0x10_1000..OLD.end()),
+                MemoryVtlType::VTL2_PERSISTED_STATE_PROTOBUF,
+            ),
+            (
+                MemoryRange::new(OLD.end()..0x40_0000),
+                MemoryVtlType::VTL2_RAM,
+            ),
+        ]
+    }
+
+    #[test]
+    fn older_layout_grows_on_host_restart() {
+        let layout = old_layout();
+        assert_eq!(
+            restored_persisted_region(OLD, layout.into_iter(), SHIM_REGION, false),
+            GROWN
+        );
+    }
+
+    #[test]
+    fn current_layout_is_unchanged() {
+        let layout = old_layout();
+        assert_eq!(
+            restored_persisted_region(GROWN, layout.into_iter(), SHIM_REGION, false),
+            GROWN
+        );
+    }
+
+    #[test]
+    fn kexec_boot_never_grows() {
+        let layout = old_layout();
+        assert_eq!(
+            restored_persisted_region(OLD, layout.into_iter(), SHIM_REGION, true),
+            OLD
+        );
+    }
+
+    #[test]
+    fn no_growth_over_non_ram_or_outside_shim_region() {
+        // A pool range in the extension.
+        let mut layout = old_layout();
+        layout.pop();
+        layout.push((
+            MemoryRange::new(OLD.end()..OLD.end() + 0x1000),
+            MemoryVtlType::VTL2_GPA_POOL,
+        ));
+        layout.push((
+            MemoryRange::new(OLD.end() + 0x1000..0x40_0000),
+            MemoryVtlType::VTL2_RAM,
+        ));
+        assert_eq!(
+            restored_persisted_region(OLD, layout.into_iter(), SHIM_REGION, false),
+            OLD
+        );
+
+        // The grown region would leave the shim-described region.
+        let small_shim_region = MemoryRange::new(0x10_0000..0x12_0000);
+        assert_eq!(
+            restored_persisted_region(OLD, old_layout().into_iter(), small_shim_region, false),
+            OLD
+        );
+
+        // The extension is not described at all.
+        let mut layout = old_layout();
+        layout.pop();
+        assert_eq!(
+            restored_persisted_region(OLD, layout.into_iter(), SHIM_REGION, false),
+            OLD
+        );
     }
 }

@@ -127,9 +127,6 @@ open_enum! {
         /// This memory is used by VTL2 to store the persisted protobuf payload.
         /// This memory is marked as reserved to the kernel.
         VTL2_PERSISTED_STATE_PROTOBUF = 12,
-        /// This memory is used by VTL2 to store persisted servicing state
-        /// across kexec. This memory is marked as reserved to the kernel.
-        VTL2_PERSISTED_SERVICING_STATE = 13,
     }
 }
 
@@ -149,7 +146,6 @@ impl MemoryVtlType {
                 | MemoryVtlType::VTL2_BOOTSHIM_LOG_BUFFER
                 | MemoryVtlType::VTL2_PERSISTED_STATE_HEADER
                 | MemoryVtlType::VTL2_PERSISTED_STATE_PROTOBUF
-                | MemoryVtlType::VTL2_PERSISTED_SERVICING_STATE
         )
     }
 
@@ -168,7 +164,6 @@ impl MemoryVtlType {
                 | MemoryVtlType::VTL2_BOOTSHIM_LOG_BUFFER
                 | MemoryVtlType::VTL2_PERSISTED_STATE_HEADER
                 | MemoryVtlType::VTL2_PERSISTED_STATE_PROTOBUF
-                | MemoryVtlType::VTL2_PERSISTED_SERVICING_STATE
         )
     }
 }
@@ -263,19 +258,27 @@ pub struct PersistedStateHeader {
     /// The size of the protobuf payload in bytes.
     /// This must be less than or equal to `protobuf_region_len`.
     pub protobuf_payload_len: u64,
-    /// The gpa for the start of the servicing state region. This must be 4K
-    /// aligned. Zero means no servicing state is stored.
-    pub servicing_state_base: u64,
-    /// The size of the servicing state region in bytes.
-    pub servicing_state_region_len: u64,
-    /// The size of the servicing state payload in bytes.
-    /// This must be less than or equal to `servicing_state_region_len`.
-    pub servicing_state_payload_len: u64,
 }
 
 impl PersistedStateHeader {
     /// "OHCLPHDR" in ASCII.
     pub const MAGIC: u64 = u64::from_le_bytes(*b"OHCLPHDR");
+}
+
+/// Size of the persisted state region, including the header page, that the
+/// boot shim reserves on a cold boot. On a host-driven restart, a smaller
+/// region left by an older version is grown to this size when possible.
+pub const PERSISTED_STATE_REGION_SIZE: u64 = 64 * 4096;
+
+/// Offset, from the start of the persisted protobuf region, of the area that
+/// guest-driven kexec uses for servicing state.
+///
+/// The area is the upper half of the protobuf region, and the topology
+/// protobuf must fit below it. It has no memory type of its own, so versions
+/// that predate kexec, which read only `protobuf_payload_len` bytes from the
+/// start of the region, can still restore from a layout that includes it.
+pub const fn kexec_servicing_area_offset(protobuf_region_len: u64) -> u64 {
+    (protobuf_region_len / 2) & !(4096 - 1)
 }
 
 /// Definitions used for save/restore between boots.

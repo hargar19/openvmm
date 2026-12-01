@@ -718,11 +718,15 @@ impl LoadedVm {
             return Ok(());
         }
 
-        let staged = kexec_prepare::prepare_kexec(
-            &igvm_data,
-            self.partition.sidecar_enabled(),
-            self.runtime_params.parsed_openhcl_boot(),
-        );
+        let parsed_boot = self.runtime_params.parsed_openhcl_boot();
+        let staged =
+            crate::loader::vtl2_config::check_kexec_servicing_area(parsed_boot).and_then(|()| {
+                kexec_prepare::prepare_kexec(
+                    &igvm_data,
+                    self.partition.sidecar_enabled(),
+                    parsed_boot,
+                )
+            });
         drop(igvm_data);
         let staged = match staged {
             Ok(staged) => staged,

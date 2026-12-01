@@ -149,7 +149,7 @@ after the blackout endpoint has been captured.
 | `handoff_kernel_init` (kexec only) | Flush completion through VM worker initialization entry when the predecessor recorded no reboot request time. |
 | `settings` | Read device platform settings and construct the thread pool. |
 | `state_read` | Retrieve and decode saved state from the host or persisted memory. |
-| `state_fixup` | Restore compatibility fixups, invalidate the persisted kexec state header, and prepare the timing ledger. The stale payload is zeroed after VTL0 resumes. |
+| `state_fixup` | Restore compatibility fixups, invalidate the persisted kexec servicing state record, and prepare the timing ledger. The stale payload is zeroed after VTL0 resumes. |
 | `vm_config` | Read VTL2 parameters and build the memory layout and processor topology. |
 | `vm_vmgs` | Open or restore the VMGS. |
 | `vm_memory` | Create the prototype partition, map guest memory, restore the DMA manager, and run the memory access self test. |
@@ -187,10 +187,11 @@ purgatory skips its own check only after a match.
 
 For host servicing, `handoff` includes serialization and host state
 transfer/restart. Right after the host acknowledges the saved state, the
-outgoing instance writes the reference time to the start of the persisted
-servicing state region. It maps that page before the VM stops, so the
-blackout pays only a 16-byte write. The incoming instance reads and clears
-the record while it reads the VTL2 parameters, then splits `handoff` into
+outgoing instance writes the reference time to the start of the kexec
+servicing area, unless that save's topology protobuf reaches it. It maps the
+page and the persisted state header before the VM stops, so the blackout
+pays only a header read and a 16-byte write. The incoming instance reads and
+clears the record while it reads the VTL2 parameters, then splits `handoff` into
 `state_send` and `host_restart`. It ignores a record outside the `handoff`
 interval. Separating the host's own restart steps requires host-side
 timestamps. The bootloader logs one `shim steps:` line with the duration of

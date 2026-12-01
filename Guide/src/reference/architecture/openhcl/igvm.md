@@ -236,6 +236,17 @@ The transition reuses the existing persisted-state
 memory for the successor's userspace restore; it does not package that state
 into a newly built initrd.
 
+The servicing state lives in the upper half of the persisted protobuf range,
+after a `[magic, length]` record. The protobuf range keeps its existing memory
+type, and the persisted state header keeps its original layout, so host-driven
+servicing still works in both directions with versions that predate kexec:
+they read only the topology protobuf at the start of the range. A cold boot
+reserves a 64-page persisted state region. A host-driven restart from an older
+version, which reserved 20 pages, grows the region to 64 pages when the added
+pages were plain VTL2 RAM. Staging refuses kexec, before the VM stops, if the
+servicing area is smaller than a cold boot provides. Writing the servicing
+state fails rather than overwrite the topology protobuf.
+
 The old host save notification still follows the normal host-driven restart
 path. Its `enable_kexec` bit is retained for wire compatibility but ignored.
 The obsolete `service-vtl2 --kexec` console path and

@@ -161,8 +161,9 @@ pub struct ParsedBootDtInfo {
     pub vtl2_persisted_header: MemoryRange,
     /// The memory range that contains the persisted protobuf region.
     pub vtl2_persisted_protobuf_region: MemoryRange,
-    /// The memory range that contains the persisted servicing state region
-    /// for kexec.
+    /// The upper part of `vtl2_persisted_protobuf_region` that guest-driven
+    /// kexec uses for servicing state. See
+    /// [`loader_defs::shim::kexec_servicing_area_offset`].
     pub vtl2_persisted_servicing_state: MemoryRange,
     /// The ranges that were accepted at load time by the host on behalf of the
     /// guest.
@@ -443,26 +444,11 @@ fn parse_openhcl(node: &Node<'_>) -> anyhow::Result<OpenhclInfo> {
         region
     };
 
-    // Report the persisted servicing state region range.
-    let vtl2_persisted_servicing_state = {
-        let mut region_iter = memory.iter().filter_map(|entry| {
-            if entry.vtl_usage() == MemoryVtlType::VTL2_PERSISTED_SERVICING_STATE {
-                Some(*entry.range())
-            } else {
-                None
-            }
-        });
-
-        let region = region_iter.next().ok_or(anyhow::anyhow!(
-            "no VTL2 persisted servicing state region range found"
-        ))?;
-
-        if region_iter.next().is_some() {
-            bail!("multiple VTL2 persisted servicing state region ranges found");
-        }
-
-        region
-    };
+    // The kexec servicing state area has no memory type of its own; it is the
+    // upper part of the protobuf region.
+    let (_, vtl2_persisted_servicing_state) = vtl2_persisted_protobuf_region.split_at_offset(
+        loader_defs::shim::kexec_servicing_area_offset(vtl2_persisted_protobuf_region.len()),
+    );
 
     let vtl0_alias_map = try_find_property(node, "vtl0-alias-map")
         .map(|prop| prop.read_u64(0).map_err(err_to_owned))
@@ -1067,18 +1053,10 @@ mod tests {
                 }),
                 AddressRange::Memory(Memory {
                     range: MemoryRangeWithNode {
-                        range: MemoryRange::new(0x51000..0x52000),
+                        range: MemoryRange::new(0x51000..0x53000),
                         vnode: 0,
                     },
                     vtl_usage: MemoryVtlType::VTL2_PERSISTED_STATE_PROTOBUF,
-                    igvm_type: MemoryMapEntryType::VTL2_PROTECTABLE,
-                }),
-                AddressRange::Memory(Memory {
-                    range: MemoryRangeWithNode {
-                        range: MemoryRange::new(0x52000..0x53000),
-                        vnode: 0,
-                    },
-                    vtl_usage: MemoryVtlType::VTL2_PERSISTED_SERVICING_STATE,
                     igvm_type: MemoryMapEntryType::VTL2_PROTECTABLE,
                 }),
                 AddressRange::Memory(Memory {
@@ -1136,7 +1114,7 @@ mod tests {
                 vnode: 0,
             }],
             vtl2_persisted_header: MemoryRange::new(0x50000..0x51000),
-            vtl2_persisted_protobuf_region: MemoryRange::new(0x51000..0x52000),
+            vtl2_persisted_protobuf_region: MemoryRange::new(0x51000..0x53000),
             vtl2_persisted_servicing_state: MemoryRange::new(0x52000..0x53000),
         };
 
