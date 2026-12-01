@@ -8,6 +8,7 @@ mod sidecar_plan;
 
 use crate::nvme_manager::save_restore_helpers::VPInterruptState;
 use anyhow::Context;
+use bootloader_fdt_parser::ParsedBootDtInfo;
 use guest_emulation_transport::api::MAX_SERVICING_IGVM_SIZE;
 use igvm::IgvmDirectiveHeader;
 use igvm::IgvmFile;
@@ -28,20 +29,28 @@ use igvm_defs::IgvmPlatformType;
 use igvm_defs::IgvmVariableHeaderType;
 use igvm_defs::VbsVpContextHeader;
 use igvm_defs::VbsVpContextRegister;
+use loader_defs::kexec::KexecBootRecord;
+use loader_defs::kexec::PhysicalRange;
 use loader_defs::kexec::SidecarPlan;
 use loader_defs::kexec::SidecarRecord;
+use loader_defs::paravisor::CommandLinePolicy;
 use loader_defs::paravisor::KexecPayloadDescriptor;
 use loader_defs::paravisor::KexecPayloadDescriptorV2;
 use loader_defs::paravisor::KexecPayloadDescriptorV3;
+use loader_defs::paravisor::KexecPayloadDescriptorV4;
+use loader_defs::paravisor::PARAVISOR_CONFIG_DEVICE_TREE_PAGE_INDEX;
+use loader_defs::paravisor::PARAVISOR_CONFIG_DEVICE_TREE_SIZE_PAGES;
 use loader_defs::paravisor::PARAVISOR_MEASURED_VTL2_CONFIG_SIZE_PAGES;
+use loader_defs::paravisor::ParavisorCommandLine;
 use loader_defs::paravisor::ParavisorMeasuredVtl2Config;
 use loader_defs::paravisor::kexec_payload_descriptor_offset;
 use loader_defs::paravisor::kexec_payload_descriptor_offset_for_version;
+use loader_defs::shim::MemoryVtlType;
+use loader_defs::shim::ShimParamsRaw;
+use memory_range::MemoryRange;
 use object::LittleEndian;
 use object::read::elf::FileHeader;
 use std::collections::TryReserveError;
-use std::ffi::CString;
-use std::fmt::Write;
 use std::fs::File;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
@@ -91,6 +100,10 @@ enum ExtractError {
         "sidecar or bootstrap is not a supported little-endian x64 ELF with a file-backed executable entry point"
     )]
     InvalidSidecar,
+    #[error("invalid static kernel command line")]
+    InvalidCommandLine,
+    #[error("initrd does not match the boot shim's size and CRC")]
+    InitrdCrc,
 }
 
 /// Where the predecessor writes CPUs that must start in Linux, after save.
@@ -109,36 +122,30 @@ pub(super) struct StagedKexec {
 pub(super) fn prepare_kexec(
     igvm_data: &[u8],
     sidecar_running: bool,
+    boot_dt: &ParsedBootDtInfo,
 ) -> anyhow::Result<StagedKexec> {
     let payload = extract_payload(igvm_data).context("failed to extract servicing IGVM")?;
     anyhow::ensure!(
-        payload.sidecar.is_none() || payload.bootstrap.is_some(),
-        "incoming IGVM requires a fresh sidecar; missing kexec bootstrap (requires descriptor V3)"
+        payload.command_line.is_some(),
+        "incoming IGVM lacks the kexec boot shim inputs (requires descriptor V4)"
     );
-    let raw_cmdline = std::fs::read_to_string("/proc/cmdline")
-        .context("failed to read current kernel command line")?;
-    let sidecar = match payload.bootstrap {
-        Some(_) => plan_sidecar(&raw_cmdline)?,
-        None => None,
-    };
+    let sidecar = plan_sidecar()?;
     anyhow::ensure!(
         !sidecar_running || sidecar.is_some(),
-        "cannot replace the active sidecar without an incoming kexec bootstrap and reserved kexec sidecar regions"
+        "cannot replace the active sidecar without reserved kexec sidecar regions"
     );
+    let record = boot_record(boot_dt, sidecar.as_ref().map(|sidecar| &sidecar.regions))?;
     let plan = sidecar.as_ref().map(|sidecar| &*sidecar.plan);
-    let cmdline = build_kexec_cmdline(&raw_cmdline, plan, payload.bootstrap.is_some())?;
     let online_cpus = online_cpu_mask()?;
-    let kernel = stage_kernel(&payload, plan).context("failed to stage servicing kernel")?;
+    let kernel =
+        stage_kernel(&payload, plan, &record).context("failed to stage servicing kernel")?;
     let initrd = stage_file(&payload.initrd, "openhcl-kexec-initrd")
         .context("failed to stage servicing initrd")?;
     drop(payload);
-    kexec_sys::kexec_file_load(
-        kernel.as_raw_fd(),
-        initrd.as_raw_fd(),
-        &cmdline,
-        kexec_sys::KEXEC_FILE_FORCE_DTB,
-    )
-    .context("kexec_file_load failed")?;
+    // The bootstrap builds the command line and device tree; kexec only
+    // provides the boot parameters they are linked into.
+    kexec_sys::kexec_file_load(kernel.as_raw_fd(), initrd.as_raw_fd(), c"", 0)
+        .context("kexec_file_load failed")?;
     Ok(StagedKexec {
         online_cpus,
         sidecar_record: sidecar.map(|sidecar| SidecarRecordTarget {
@@ -146,6 +153,97 @@ pub(super) fn prepare_kexec(
             cpu_count: sidecar.plan.cpu_count,
         }),
     })
+}
+
+/// Describe the running instance's VTL2 layout, which the kexec boot shim
+/// must keep in place.
+fn boot_record(
+    boot_dt: &ParsedBootDtInfo,
+    sidecar_regions: Option<&[Range<u64>; 2]>,
+) -> anyhow::Result<KexecBootRecord> {
+    let range = |range: MemoryRange| PhysicalRange {
+        base: range.start(),
+        size: range.len(),
+    };
+    let single = |typ: MemoryVtlType| {
+        let mut ranges = boot_dt
+            .partition_memory_map
+            .iter()
+            .filter(|entry| entry.vtl_usage() == typ)
+            .map(|entry| *entry.range());
+        let first = ranges.next();
+        anyhow::ensure!(ranges.next().is_none(), "multiple {typ:?} ranges");
+        Ok(first)
+    };
+    anyhow::ensure!(
+        boot_dt.isolation == bootloader_fdt_parser::IsolationType::None,
+        "kexec servicing requires a non-isolated VM"
+    );
+    let &[config] = boot_dt.config_ranges.as_slice() else {
+        anyhow::bail!(
+            "running instance released the host device tree; kexec requires a cold boot or host servicing with a boot shim that keeps it"
+        );
+    };
+    let device_tree = MemoryRange::new(
+        config.start() + PARAVISOR_CONFIG_DEVICE_TREE_PAGE_INDEX * hvdef::HV_PAGE_SIZE
+            ..config.start()
+                + (PARAVISOR_CONFIG_DEVICE_TREE_PAGE_INDEX
+                    + PARAVISOR_CONFIG_DEVICE_TREE_SIZE_PAGES)
+                    * hvdef::HV_PAGE_SIZE,
+    );
+    anyhow::ensure!(
+        config.contains(&device_tree),
+        "running instance released the host device tree; kexec requires a cold boot or host servicing with a boot shim that keeps it"
+    );
+    let log_buffer =
+        single(MemoryVtlType::VTL2_BOOTSHIM_LOG_BUFFER)?.context("missing boot shim log buffer")?;
+    let sidecar_image = single(MemoryVtlType::VTL2_SIDECAR_IMAGE)?;
+    let reserved = (!boot_dt.vtl2_reserved_range.is_empty()).then_some(boot_dt.vtl2_reserved_range);
+    let persisted = MemoryRange::try_new(
+        boot_dt.vtl2_persisted_header.start()..boot_dt.vtl2_persisted_servicing_state.end(),
+    )
+    .context("invalid persisted state range")?;
+    let image = [
+        Some(config),
+        Some(log_buffer),
+        Some(persisted),
+        reserved,
+        sidecar_image,
+    ];
+    let image = image.iter().flatten();
+    let used = MemoryRange::new(
+        image.clone().map(|range| range.start()).min().unwrap()
+            ..image.map(|range| range.end()).max().unwrap(),
+    );
+    let (Some(first), Some(last)) = (boot_dt.vtl2_memory.first(), boot_dt.vtl2_memory.last())
+    else {
+        anyhow::bail!("no VTL2 memory");
+    };
+    let zero = PhysicalRange { base: 0, size: 0 };
+    let record = KexecBootRecord {
+        magic: KexecBootRecord::MAGIC,
+        version: KexecBootRecord::VERSION,
+        header_size: size_of::<KexecBootRecord>() as u32,
+        parameter_region: range(config),
+        vtl2_reserved_region: reserved.map_or(zero, range),
+        log_buffer: range(log_buffer),
+        sidecar_image: sidecar_image.map_or(zero, range),
+        persisted_state: range(persisted),
+        used: range(used),
+        memory: range(MemoryRange::new(first.range.start()..last.range.end())),
+        kexec_sidecar_regions: sidecar_regions.map_or([zero; 2], |regions| {
+            regions.clone().map(|region| PhysicalRange {
+                base: region.start,
+                size: region.end - region.start,
+            })
+        }),
+        reserved: [0; 2],
+    };
+    anyhow::ensure!(
+        record.validate(),
+        "invalid VTL2 layout for kexec: {record:x?}"
+    );
+    Ok(record)
 }
 
 /// Build the record of CPUs whose restored device interrupts require Linux.
@@ -166,26 +264,13 @@ pub(super) fn sidecar_record(
     record
 }
 
-fn plan_sidecar(cmdline: &str) -> anyhow::Result<Option<sidecar_plan::SidecarStaging>> {
+fn plan_sidecar() -> anyhow::Result<Option<sidecar_plan::SidecarStaging>> {
     let fdt = match std::fs::read("/sys/firmware/fdt") {
         Ok(fdt) => fdt,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err).context("failed to read device tree"),
     };
-    sidecar_plan::plan(&fdt, sidecar_logging(cmdline)).context("failed to plan kexec sidecar")
-}
-
-/// Mirrors the boot shim's `OPENHCL_SIDECAR=` parsing.
-fn sidecar_logging(cmdline: &str) -> bool {
-    cmdline
-        .split_whitespace()
-        .filter_map(|word| word.strip_prefix("OPENHCL_SIDECAR="))
-        .flat_map(|value| value.split(','))
-        .fold(false, |logging, item| match item {
-            "on" | "off" => false,
-            "log" => true,
-            _ => logging,
-        })
+    sidecar_plan::plan(&fdt).context("failed to plan kexec sidecar")
 }
 
 pub(super) fn online_cpu_mask() -> anyhow::Result<String> {
@@ -193,45 +278,6 @@ pub(super) fn online_cpu_mask() -> anyhow::Result<String> {
         .context("failed to read online CPU mask")?
         .trim()
         .to_owned())
-}
-
-/// The bootstrap narrows the padded all-CPU `boot_cpus=` value in place and
-/// fills the padded timing value.
-fn build_kexec_cmdline(
-    raw: &str,
-    plan: Option<&SidecarPlan>,
-    bootstrap: bool,
-) -> anyhow::Result<CString> {
-    use loader_defs::kexec::BOOTSTRAP_TIMES_PARAM;
-    use loader_defs::kexec::BOOTSTRAP_TIMES_WIDTH;
-
-    let raw = CString::new(raw).context("kernel command line contains a NUL byte")?;
-    let mut cmdline = raw
-        .to_str()?
-        .split_whitespace()
-        .filter(|word| {
-            !word.starts_with("boot_cpus=")
-                && !word.starts_with("OPENHCL_KEXEC_SERVICING=")
-                && !word
-                    .strip_prefix(BOOTSTRAP_TIMES_PARAM)
-                    .is_some_and(|rest| rest.starts_with('='))
-        })
-        .fold(String::new(), |cmdline, word| cmdline + word + " ");
-    if let Some(plan) = plan {
-        let value = format!("0-{}", plan.cpu_count - 1);
-        let width = plan.boot_cpus_width as usize;
-        anyhow::ensure!(value.len() <= width, "boot_cpus placeholder too narrow");
-        write!(cmdline, "boot_cpus={value:<width$} ")?;
-    }
-    if bootstrap {
-        write!(
-            cmdline,
-            "{BOOTSTRAP_TIMES_PARAM}={:BOOTSTRAP_TIMES_WIDTH$} ",
-            ""
-        )?;
-    }
-    cmdline.push_str("OPENHCL_KEXEC_SERVICING=1");
-    CString::new(cmdline).context("invalid kexec command line")
 }
 
 fn stage_file(data: &[u8], name: &str) -> anyhow::Result<File> {
@@ -243,19 +289,24 @@ fn stage_file(data: &[u8], name: &str) -> anyhow::Result<File> {
     Ok(file)
 }
 
-fn stage_kernel(payload: &Payload, plan: Option<&SidecarPlan>) -> anyhow::Result<File> {
-    let Some(bootstrap) = &payload.bootstrap else {
-        anyhow::ensure!(
-            payload.sidecar.is_none() && plan.is_none(),
-            "sidecar requires a kexec bootstrap"
-        );
-        return stage_file(&payload.kernel, "openhcl-kexec-kernel");
+fn stage_kernel(
+    payload: &Payload,
+    plan: Option<&SidecarPlan>,
+    record: &KexecBootRecord,
+) -> anyhow::Result<File> {
+    let (Some(sidecar), Some(bootstrap), Some(command_line)) =
+        (&payload.sidecar, &payload.bootstrap, &payload.command_line)
+    else {
+        anyhow::bail!("incoming IGVM lacks the kexec boot shim (requires descriptor V4)");
     };
-    let sidecar = payload
-        .sidecar
-        .as_ref()
-        .context("bootstrap requires a sidecar payload")?;
-    composite::stage(&payload.kernel, sidecar, bootstrap, plan)
+    composite::stage(
+        &payload.kernel,
+        sidecar,
+        bootstrap,
+        plan,
+        record,
+        command_line,
+    )
 }
 
 fn read_header<T: FromBytes + Immutable + KnownLayout>(data: &[u8]) -> Result<T, ExtractError> {
@@ -443,6 +494,8 @@ struct Payload {
     initrd: Vec<u8>,
     sidecar: Option<Vec<u8>>,
     bootstrap: Option<Vec<u8>>,
+    /// The measured static command line page for the kexec boot shim.
+    command_line: Option<Vec<u8>>,
 }
 
 fn payload_range(base: u64, size: u64) -> Result<Range<u64>, ExtractError> {
@@ -566,7 +619,9 @@ fn extract_payload(data: &[u8]) -> Result<Payload, ExtractError> {
         .ok_or(ExtractError::InvalidDescriptor)?;
     let sidecar_range = match descriptor.version {
         KexecPayloadDescriptor::VERSION => None,
-        KexecPayloadDescriptorV2::VERSION | KexecPayloadDescriptorV3::VERSION => {
+        KexecPayloadDescriptorV2::VERSION
+        | KexecPayloadDescriptorV3::VERSION
+        | KexecPayloadDescriptorV4::VERSION => {
             let (descriptor, _) = KexecPayloadDescriptorV2::read_from_prefix(descriptor_data)
                 .map_err(|_| ExtractError::InvalidDescriptor)?;
             match (descriptor.sidecar_base, descriptor.sidecar_size) {
@@ -577,7 +632,10 @@ fn extract_payload(data: &[u8]) -> Result<Payload, ExtractError> {
         }
         _ => return Err(ExtractError::InvalidDescriptor),
     };
-    let bootstrap_range = if descriptor.version == KexecPayloadDescriptorV3::VERSION {
+    let bootstrap_range = if matches!(
+        descriptor.version,
+        KexecPayloadDescriptorV3::VERSION | KexecPayloadDescriptorV4::VERSION
+    ) {
         let (descriptor, _) = KexecPayloadDescriptorV3::read_from_prefix(descriptor_data)
             .map_err(|_| ExtractError::InvalidDescriptor)?;
         if sidecar_range.is_none() || descriptor.bootstrap_base == 0 {
@@ -587,6 +645,18 @@ fn extract_payload(data: &[u8]) -> Result<Payload, ExtractError> {
             descriptor.bootstrap_base,
             descriptor.bootstrap_size,
         )?)
+    } else {
+        None
+    };
+    let boot_page_ranges = if descriptor.version == KexecPayloadDescriptorV4::VERSION {
+        let (descriptor, _) = KexecPayloadDescriptorV4::read_from_prefix(descriptor_data)
+            .map_err(|_| ExtractError::InvalidDescriptor)?;
+        let command_line = payload_range(descriptor.command_line_base, PAGE_SIZE as u64)?;
+        let shim_params = payload_range(descriptor.shim_params_base, PAGE_SIZE as u64)?;
+        if overlaps(&command_line, &shim_params) {
+            return Err(ExtractError::OverlappingPayloads);
+        }
+        Some([command_line, shim_params])
     } else {
         None
     };
@@ -606,6 +676,13 @@ fn extract_payload(data: &[u8]) -> Result<Payload, ExtractError> {
                 .chain(sidecar_range.as_ref())
                 .any(|range| overlaps(bootstrap, range))
         })
+        || boot_page_ranges.iter().flatten().any(|page| {
+            [&kernel_range, &initrd_range, &config_range]
+                .into_iter()
+                .chain(sidecar_range.as_ref())
+                .chain(bootstrap_range.as_ref())
+                .any(|range| overlaps(page, range))
+        })
     {
         return Err(ExtractError::OverlappingPayloads);
     }
@@ -618,7 +695,11 @@ fn extract_payload(data: &[u8]) -> Result<Payload, ExtractError> {
         &mut total,
         usize::try_from(descriptor.initrd_size).map_err(|_| ExtractError::TooLarge)?,
     )?;
-    for range in sidecar_range.iter().chain(bootstrap_range.iter()) {
+    for range in sidecar_range
+        .iter()
+        .chain(bootstrap_range.iter())
+        .chain(boot_page_ranges.iter().flatten())
+    {
         account_expansion(
             &mut total,
             usize::try_from(range.end - range.start).map_err(|_| ExtractError::TooLarge)?,
@@ -641,12 +722,46 @@ fn extract_payload(data: &[u8]) -> Result<Payload, ExtractError> {
             Ok::<_, ExtractError>(bytes)
         })
         .transpose()?;
+    let command_line = boot_page_ranges
+        .map(|[command_line, shim_params]| {
+            let command_line = copy_range(&pages, &command_line)?;
+            validate_command_line(&command_line)?;
+            let (shim_params, _) =
+                ShimParamsRaw::read_from_prefix(copy_range(&pages, &shim_params)?.as_slice())
+                    .map_err(|_| ExtractError::InvalidDescriptor)?;
+            // The kexec boot shim does not see the IGVM initrd, so check it
+            // here as the boot shim would, before the VM stops.
+            if shim_params.initrd_size != initrd.len() as u64
+                || crc32fast::hash(&initrd) != shim_params.initrd_crc
+            {
+                return Err(ExtractError::InitrdCrc);
+            }
+            Ok::<_, ExtractError>(command_line)
+        })
+        .transpose()?;
     Ok(Payload {
         kernel,
         initrd,
         sidecar,
         bootstrap,
+        command_line,
     })
+}
+
+/// Checks the static command line as the boot shim would read it.
+fn validate_command_line(page: &[u8]) -> Result<(), ExtractError> {
+    let command_line = ParavisorCommandLine::read_from_bytes(page)
+        .map_err(|_| ExtractError::InvalidCommandLine)?;
+    if !matches!(
+        command_line.policy,
+        CommandLinePolicy::STATIC | CommandLinePolicy::APPEND_CHOSEN
+    ) || command_line.static_command_line_len as usize
+        > loader_defs::paravisor::COMMAND_LINE_SIZE
+        || command_line.command_line().is_none()
+    {
+        return Err(ExtractError::InvalidCommandLine);
+    }
+    Ok(())
 }
 
 fn validate_sidecar(data: &[u8]) -> Result<(), ExtractError> {
@@ -765,6 +880,81 @@ mod tests {
     const KERNEL_GPA: u64 = 0x20000;
     const INITRD_GPA: u64 = 0x30000;
     const SIDECAR_GPA: u64 = 0x40000;
+    const BOOTSTRAP_GPA: u64 = 0x50000;
+    const COMMAND_LINE_GPA: u64 = 0x60000;
+    const SHIM_PARAMS_GPA: u64 = 0x61000;
+
+    pub(super) fn record_fixture() -> KexecBootRecord {
+        let range = |base, size| PhysicalRange { base, size };
+        KexecBootRecord {
+            magic: KexecBootRecord::MAGIC,
+            version: KexecBootRecord::VERSION,
+            header_size: size_of::<KexecBootRecord>() as u32,
+            parameter_region: range(0xa00_0000, 0x16_9000),
+            vtl2_reserved_region: range(0xb00_0000, 0x4000),
+            log_buffer: range(0xb10_0000, 0x1000),
+            sidecar_image: range(0x900_0000, 0x2_0000),
+            persisted_state: range(0x800_0000, 0x4_0000),
+            used: range(0x800_0000, 0x310_1000),
+            memory: range(0x800_0000, 0x1000_0000),
+            kexec_sidecar_regions: [range(0x1000_0000, 0x20_0000), range(0x1020_0000, 0x20_0000)],
+            reserved: [0; 2],
+        }
+    }
+
+    /// The running boot device tree matching [`record_fixture`].
+    fn boot_dt_fixture() -> ParsedBootDtInfo {
+        use bootloader_fdt_parser::AddressRange;
+        use bootloader_fdt_parser::Memory;
+        use vm_topology::memory::MemoryRangeWithNode;
+
+        let memory = |start, end, vtl_usage| {
+            AddressRange::Memory(Memory {
+                range: MemoryRangeWithNode {
+                    range: MemoryRange::new(start..end),
+                    vnode: 0,
+                },
+                vtl_usage,
+                igvm_type: igvm_defs::MemoryMapEntryType::VTL2_PROTECTABLE,
+            })
+        };
+        ParsedBootDtInfo {
+            cpus: Vec::new(),
+            vtl0_alias_map: None,
+            vtl2_memory: vec![MemoryRangeWithNode {
+                range: MemoryRange::new(0x800_0000..0x1800_0000),
+                vnode: 0,
+            }],
+            partition_memory_map: vec![
+                memory(0x900_0000, 0x902_0000, MemoryVtlType::VTL2_SIDECAR_IMAGE),
+                memory(
+                    0xb10_0000,
+                    0xb10_1000,
+                    MemoryVtlType::VTL2_BOOTSHIM_LOG_BUFFER,
+                ),
+            ],
+            vtl0_mmio: Vec::new(),
+            config_ranges: vec![MemoryRange::new(0xa00_0000..0xa16_9000)],
+            vtl2_reserved_range: MemoryRange::new(0xb00_0000..0xb00_4000),
+            vtl2_persisted_header: MemoryRange::new(0x800_0000..0x800_1000),
+            vtl2_persisted_protobuf_region: MemoryRange::new(0x800_1000..0x802_0000),
+            vtl2_persisted_servicing_state: MemoryRange::new(0x802_0000..0x804_0000),
+            accepted_ranges: Vec::new(),
+            memory_allocation_mode: bootloader_fdt_parser::MemoryAllocationMode::Host,
+            isolation: bootloader_fdt_parser::IsolationType::None,
+            private_pool_ranges: Vec::new(),
+            gic: None,
+        }
+    }
+
+    pub(super) fn command_line_fixture() -> Vec<u8> {
+        let mut command_line = ParavisorCommandLine::new_zeroed();
+        command_line.policy = CommandLinePolicy::APPEND_CHOSEN;
+        let text = b"OPENHCL_TEST=1";
+        command_line.static_command_line[..text.len()].copy_from_slice(text);
+        command_line.static_command_line_len = text.len() as u16;
+        command_line.as_bytes().to_vec()
+    }
 
     #[test]
     #[ignore = "requires OPENHCL_TEST_SERVICING_IGVM, OPENHCL_TEST_VMLINUX and OPENHCL_TEST_INITRD artifacts"]
@@ -807,7 +997,7 @@ mod tests {
             ),
         }
         if payload.bootstrap.is_some() {
-            let mut composite = stage_kernel(&payload, None)
+            let mut composite = stage_kernel(&payload, None, &record_fixture())
                 .expect("generated components must produce a loader-compatible ELF");
             let mut bytes = Vec::new();
             composite.read_to_end(&mut bytes).unwrap();
@@ -847,6 +1037,10 @@ mod tests {
         bootstrap: Vec<u8>,
         bootstrap_base: u64,
         bootstrap_size: u64,
+        command_line: Vec<u8>,
+        command_line_base: u64,
+        shim_params: Vec<u8>,
+        shim_params_base: u64,
     }
 
     pub(super) fn kernel_fixture() -> Vec<u8> {
@@ -895,6 +1089,11 @@ mod tests {
             let kernel = kernel_fixture();
             let mut initrd = vec![0x5a; PAGE_SIZE + 17];
             initrd[PAGE_SIZE..].fill(0);
+            let mut shim_params = ShimParamsRaw::new_zeroed();
+            shim_params.initrd_size = initrd.len() as u64;
+            shim_params.initrd_crc = crc32fast::hash(&initrd);
+            let mut shim_params = shim_params.as_bytes().to_vec();
+            shim_params.resize(PAGE_SIZE, 0);
             Self {
                 revision: IgvmRevision::V1,
                 platforms: vec![IgvmPlatformHeader::SupportedPlatform(
@@ -924,6 +1123,10 @@ mod tests {
                 bootstrap: Vec::new(),
                 bootstrap_base: 0,
                 bootstrap_size: 0,
+                command_line: command_line_fixture(),
+                command_line_base: COMMAND_LINE_GPA,
+                shim_params,
+                shim_params_base: SHIM_PARAMS_GPA,
             }
         }
 
@@ -934,6 +1137,15 @@ mod tests {
             self.sidecar_base = SIDECAR_GPA;
             self.sidecar_size = self.sidecar.len() as u64;
             self
+        }
+
+        fn with_bootstrap(self) -> Self {
+            let mut this = self.with_sidecar();
+            this.descriptor.version = KexecPayloadDescriptorV4::VERSION;
+            this.bootstrap = kernel_fixture();
+            this.bootstrap_base = BOOTSTRAP_GPA;
+            this.bootstrap_size = this.bootstrap.len() as u64;
+            this
         }
 
         fn directives(&self) -> Vec<IgvmDirectiveHeader> {
@@ -954,7 +1166,9 @@ mod tests {
                 .copy_from_slice(self.descriptor.as_bytes());
             if matches!(
                 self.descriptor.version,
-                KexecPayloadDescriptorV2::VERSION | KexecPayloadDescriptorV3::VERSION
+                KexecPayloadDescriptorV2::VERSION
+                    | KexecPayloadDescriptorV3::VERSION
+                    | KexecPayloadDescriptorV4::VERSION
             ) {
                 let descriptor = KexecPayloadDescriptorV2 {
                     common: self.descriptor,
@@ -963,7 +1177,7 @@ mod tests {
                 };
                 config_bytes[offset..offset + size_of::<KexecPayloadDescriptorV2>()]
                     .copy_from_slice(descriptor.as_bytes());
-                if self.descriptor.version == KexecPayloadDescriptorV3::VERSION {
+                if self.descriptor.version != KexecPayloadDescriptorV2::VERSION {
                     let descriptor = KexecPayloadDescriptorV3 {
                         common: descriptor,
                         bootstrap_base: self.bootstrap_base,
@@ -971,6 +1185,15 @@ mod tests {
                     };
                     config_bytes[offset..offset + size_of::<KexecPayloadDescriptorV3>()]
                         .copy_from_slice(descriptor.as_bytes());
+                    if self.descriptor.version == KexecPayloadDescriptorV4::VERSION {
+                        let descriptor = KexecPayloadDescriptorV4 {
+                            common: descriptor,
+                            command_line_base: self.command_line_base,
+                            shim_params_base: self.shim_params_base,
+                        };
+                        config_bytes[offset..offset + size_of::<KexecPayloadDescriptorV4>()]
+                            .copy_from_slice(descriptor.as_bytes());
+                    }
                 }
             }
             let mut directives = Vec::new();
@@ -979,7 +1202,9 @@ mod tests {
                 (KERNEL_GPA, self.kernel.as_slice()),
                 (INITRD_GPA, self.initrd.as_slice()),
                 (SIDECAR_GPA, self.sidecar.as_slice()),
-                (0x50000, self.bootstrap.as_slice()),
+                (BOOTSTRAP_GPA, self.bootstrap.as_slice()),
+                (COMMAND_LINE_GPA, self.command_line.as_slice()),
+                (SHIM_PARAMS_GPA, self.shim_params.as_slice()),
             ] {
                 for (index, chunk) in bytes.chunks(PAGE_SIZE).enumerate() {
                     directives.push(IgvmDirectiveHeader::PageData {
@@ -1080,23 +1305,21 @@ mod tests {
     }
 
     #[test]
-    fn extracts_v3_bootstrap_and_checks_staging_requirements() {
-        let mut fixture = Fixture::new(0).with_sidecar();
+    fn extracts_v3_bootstrap_but_requires_v4_to_stage() {
+        let mut fixture = Fixture::new(0).with_bootstrap();
         fixture.descriptor.version = KexecPayloadDescriptorV3::VERSION;
-        fixture.bootstrap = kernel_fixture();
-        fixture.bootstrap_base = 0x50000;
-        fixture.bootstrap_size = fixture.bootstrap.len() as u64;
         let payload = extract_payload(&fixture.image()).unwrap();
         assert_eq!(
             payload.bootstrap.as_deref(),
             Some(fixture.bootstrap.as_slice())
         );
-        assert!(stage_kernel(&payload, None).is_err());
+        assert!(payload.command_line.is_none());
+        assert!(stage_kernel(&payload, None, &record_fixture()).is_err());
         assert!(
-            prepare_kexec(&fixture.image(), true)
+            prepare_kexec(&fixture.image(), false, &boot_dt_fixture())
                 .unwrap_err()
                 .to_string()
-                .contains("active sidecar")
+                .contains("requires descriptor V4")
         );
         fixture.bootstrap_base = fixture.sidecar_base;
         assert!(matches!(
@@ -1111,10 +1334,101 @@ mod tests {
     }
 
     #[test]
+    fn extracts_v4_boot_pages_and_checks_staging_requirements() {
+        let fixture = Fixture::new(0).with_bootstrap();
+        let payload = extract_payload(&fixture.image()).unwrap();
+        assert_eq!(
+            payload.command_line.as_deref(),
+            Some(fixture.command_line.as_slice())
+        );
+        assert_eq!(payload.initrd, fixture.initrd);
+        assert!(
+            prepare_kexec(&fixture.image(), true, &boot_dt_fixture())
+                .unwrap_err()
+                .to_string()
+                .contains("active sidecar")
+        );
+    }
+
+    #[test]
+    fn v4_boot_pages_are_validated() {
+        for variant in 0..6 {
+            let mut fixture = Fixture::new(0).with_bootstrap();
+            let expected = match variant {
+                0 => {
+                    fixture.initrd[0] ^= 1;
+                    ExtractError::InitrdCrc
+                }
+                1 => {
+                    let crc = core::mem::offset_of!(ShimParamsRaw, initrd_crc);
+                    fixture.shim_params[crc] ^= 1;
+                    ExtractError::InitrdCrc
+                }
+                2 => {
+                    fixture.command_line[..2].copy_from_slice(&7u16.to_le_bytes());
+                    ExtractError::InvalidCommandLine
+                }
+                3 => {
+                    fixture.command_line[2..4].copy_from_slice(&4093u16.to_le_bytes());
+                    ExtractError::InvalidCommandLine
+                }
+                4 => {
+                    fixture.command_line[4] = 0xff;
+                    ExtractError::InvalidCommandLine
+                }
+                _ => {
+                    fixture.command_line_base = KERNEL_GPA;
+                    ExtractError::OverlappingPayloads
+                }
+            };
+            let error = extract_payload(&fixture.image()).unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(&expected),
+                "variant {variant}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn sidecar_handoff_is_rejected_before_staging() {
         let fixture = Fixture::new(0).with_sidecar();
-        let error = prepare_kexec(&fixture.image(), false).unwrap_err();
-        assert!(error.to_string().contains("missing kexec bootstrap"));
+        let error = prepare_kexec(&fixture.image(), false, &boot_dt_fixture()).unwrap_err();
+        assert!(error.to_string().contains("requires descriptor V4"));
+    }
+
+    #[test]
+    fn boot_record_describes_running_layout() {
+        let regions = [0x1000_0000..0x1020_0000, 0x1020_0000..0x1040_0000];
+        let record = boot_record(&boot_dt_fixture(), Some(&regions)).unwrap();
+        assert_eq!(record.as_bytes(), record_fixture().as_bytes());
+
+        let record = boot_record(&boot_dt_fixture(), None).unwrap();
+        assert_eq!(record.kexec_sidecar_regions[1].size, 0);
+
+        let mut released = boot_dt_fixture();
+        let config = released.config_ranges[0];
+        let dt = config.start() + PARAVISOR_CONFIG_DEVICE_TREE_PAGE_INDEX * hvdef::HV_PAGE_SIZE;
+        released.config_ranges = vec![
+            MemoryRange::new(config.start()..dt),
+            MemoryRange::new(
+                dt + PARAVISOR_CONFIG_DEVICE_TREE_SIZE_PAGES * hvdef::HV_PAGE_SIZE..config.end(),
+            ),
+        ];
+        assert!(
+            boot_record(&released, None)
+                .unwrap_err()
+                .to_string()
+                .contains("released the host device tree")
+        );
+
+        let mut isolated = boot_dt_fixture();
+        isolated.isolation = bootloader_fdt_parser::IsolationType::Vbs;
+        assert!(boot_record(&isolated, None).is_err());
+
+        let mut overlapping = boot_dt_fixture();
+        overlapping.vtl2_reserved_range = MemoryRange::new(0xa00_0000..0xa00_4000);
+        assert!(boot_record(&overlapping, None).is_err());
     }
 
     #[test]
@@ -1839,73 +2153,5 @@ mod tests {
     #[test]
     fn staged_memfd_rejects_invalid_name() {
         assert!(stage_file(b"payload", "invalid\0name").is_err());
-    }
-
-    #[test]
-    fn cmdline_removes_all_stale_options_and_adds_one_marker() {
-        let cmdline = build_kexec_cmdline("console=ttyS0 boot_cpus=1 OPENHCL_KEXEC_SERVICING=0\nroot=/dev/ram0 boot_cpus=2 OPENHCL_KEXEC_SERVICING=1 OPENHCL_KEXEC_BOOTSTRAP_TIMES= OPENHCL_KEXEC_BOOTSTRAP_TIMES=1,2 OPENHCL_KEXEC_BOOTSTRAP_TIMESX=3", None, false).unwrap();
-        assert_eq!(
-            cmdline.to_str().unwrap(),
-            "console=ttyS0 root=/dev/ram0 OPENHCL_KEXEC_BOOTSTRAP_TIMESX=3 OPENHCL_KEXEC_SERVICING=1"
-        );
-        assert_eq!(
-            build_kexec_cmdline(" \n", None, false)
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            "OPENHCL_KEXEC_SERVICING=1"
-        );
-    }
-
-    #[test]
-    fn cmdline_pads_bootstrap_times_placeholder() {
-        let cmdline =
-            build_kexec_cmdline("a OPENHCL_KEXEC_BOOTSTRAP_TIMES=1,2", None, true).unwrap();
-        assert_eq!(
-            cmdline.to_str().unwrap(),
-            format!(
-                "a OPENHCL_KEXEC_BOOTSTRAP_TIMES={} OPENHCL_KEXEC_SERVICING=1",
-                " ".repeat(loader_defs::kexec::BOOTSTRAP_TIMES_WIDTH)
-            )
-        );
-    }
-
-    #[test]
-    fn cmdline_pads_all_cpu_boot_cpus_placeholder() {
-        use zerocopy::FromZeros;
-        let mut plan = SidecarPlan::new_zeroed();
-        plan.cpu_count = 64;
-        plan.boot_cpus_width = 8;
-        let cmdline = build_kexec_cmdline("a boot_cpus=0,32 b", Some(&plan), false).unwrap();
-        assert_eq!(
-            cmdline.to_str().unwrap(),
-            "a b boot_cpus=0-63     OPENHCL_KEXEC_SERVICING=1"
-        );
-        plan.boot_cpus_width = 3;
-        assert!(build_kexec_cmdline("a", Some(&plan), false).is_err());
-    }
-
-    #[test]
-    fn sidecar_logging_matches_boot_shim_parsing() {
-        for (cmdline, logging) in [
-            ("", false),
-            ("OPENHCL_SIDECAR=log", true),
-            ("OPENHCL_SIDECAR=on,log", true),
-            ("OPENHCL_SIDECAR=log OPENHCL_SIDECAR=on", false),
-            ("OPENHCL_SIDECAR=log,bogus", true),
-        ] {
-            assert_eq!(sidecar_logging(cmdline), logging, "{cmdline}");
-        }
-    }
-
-    #[test]
-    fn cmdline_rejects_nul_even_in_removed_options() {
-        for raw in [
-            "console=ttyS0\0",
-            "boot_cpus=1\0",
-            "OPENHCL_KEXEC_SERVICING=0\0",
-        ] {
-            assert!(build_kexec_cmdline(raw, None, false).is_err());
-        }
     }
 }

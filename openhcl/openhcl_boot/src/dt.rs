@@ -9,6 +9,7 @@ use crate::host_params::PartitionInfo;
 use crate::host_params::shim_params::IsolationType;
 use crate::memory::AddressSpaceManager;
 use crate::memory::MAX_RESERVED_MEM_RANGES;
+use crate::sidecar::KexecSidecarRegions;
 use crate::sidecar::SidecarConfig;
 use crate::single_threaded::off_stack;
 use arrayvec::ArrayString;
@@ -167,6 +168,7 @@ pub fn write_dt(
     initrd: Range<u64>,
     cmdline: &ArrayString<COMMAND_LINE_SIZE>,
     sidecar: Option<&SidecarConfig<'_>>,
+    kexec_sidecar: Option<&KexecSidecarRegions<'_>>,
     boot_times: Option<BootTimes>,
     #[cfg_attr(target_arch = "aarch64", expect(unused_variables))]
     // isolation_type is unused on aarch64
@@ -521,31 +523,21 @@ pub fn write_dt(
 
     root_builder = simple_bus_builder.end_node()?;
 
-    if let Some((sidecar, kexec)) = sidecar.and_then(|s| Some((s, s.kexec.as_ref()?))) {
+    if let Some(kexec) = kexec_sidecar {
         let p_cpu_count = root_builder.add_string(loader_defs::kexec::SIDECAR_DT_CPU_COUNT)?;
         let p_image_size = root_builder.add_string(loader_defs::kexec::SIDECAR_DT_IMAGE_SIZE)?;
         let p_regions = root_builder.add_string(loader_defs::kexec::SIDECAR_DT_REGIONS)?;
         let p_chunks = root_builder.add_string(loader_defs::kexec::SIDECAR_DT_CHUNKS)?;
-        let mut chunks =
-            off_stack!(ArrayVec<u64, { 4 * sidecar_defs::MAX_NODES }>, ArrayVec::new_const());
-        chunks.clear();
-        for (node, (offset, size)) in sidecar
-            .node_params
-            .iter()
-            .zip(kexec.arenas(sidecar.node_params))
-        {
-            chunks.extend([node.base_vp.into(), node.vp_count.into(), offset, size]);
-        }
         let [first, second] = kexec.regions;
         root_builder = root_builder
             .start_node(loader_defs::kexec::SIDECAR_DT_NODE_NAME)?
-            .add_u32(p_cpu_count, sidecar.num_cpus as u32)?
+            .add_u32(p_cpu_count, kexec.cpu_count)?
             .add_u64(p_image_size, kexec.image_size)?
             .add_u64_array(
                 p_regions,
                 &[first.start(), first.len(), second.start(), second.len()],
             )?
-            .add_u64_array(p_chunks, &chunks)?
+            .add_u64_array(p_chunks, kexec.chunks.as_flattened())?
             .end_node()?;
     }
 

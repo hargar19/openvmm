@@ -611,14 +611,12 @@ impl UnderhillVmWorker {
             timeline.record("save", timings.save_complete);
             timeline.record("shutdown", timings.shutdown_complete);
             timeline.record("flush", timings.flush_complete);
-            let boot_times = if kexec_servicing {
-                None
-            } else {
-                bootloader_fdt_parser::BootTimes::new().ok()
-            };
+            let boot_times = bootloader_fdt_parser::BootTimes::new().ok();
+            // After kexec, the boot times span the bootstrap, from its entry
+            // to its jump to Linux.
             let kexec = kexec_servicing.then(|| crate::reference_time::KexecHandoffTimes {
                 trigger: kexec_trigger_time,
-                bootstrap: servicing::kexec_bootstrap_times(),
+                bootstrap: boot_times.and_then(|times| Some((times.start?, times.end?))),
             });
             timeline.record_boot(kexec, boot_times, worker_entry);
             timeline.record_optional("settings", settings_complete);

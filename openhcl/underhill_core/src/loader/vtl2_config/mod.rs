@@ -116,11 +116,13 @@ impl MeasuredVtl2Info {
 
 /// Map of the portion of memory that contains the VTL2 parameters to read.
 ///
-/// If configured, on drop this mapping zeroes out the specified config ranges.
+/// If configured, on drop this mapping zeroes out the specified config ranges,
+/// except for any range it was told to keep.
 struct Vtl2ParamsMap<'a> {
     mapping: SparseMapping,
     zero_on_drop: bool,
     ranges: &'a [MemoryRange],
+    keep: Option<MemoryRange>,
 }
 
 impl<'a> Vtl2ParamsMap<'a> {
@@ -167,7 +169,14 @@ impl<'a> Vtl2ParamsMap<'a> {
             mapping,
             ranges,
             zero_on_drop,
+            keep: None,
         })
+    }
+
+    /// Do not zero `keep` on drop.
+    fn keeping(mut self, keep: MemoryRange) -> Self {
+        self.keep = Some(keep);
+        self
     }
 
     fn new(config_ranges: &'a [MemoryRange], zero_on_drop: bool) -> anyhow::Result<Self> {
@@ -205,7 +214,7 @@ impl Drop for Vtl2ParamsMap<'_> {
                 .expect("already checked that there is at least one range")
                 .start();
 
-            for range in self.ranges {
+            for range in memory_range::subtract_ranges(self.ranges.iter().copied(), self.keep) {
                 self.mapping
                     .fill_at((range.start() - base) as usize, 0, range.len() as usize)
                     .unwrap();
@@ -625,13 +634,26 @@ pub fn clear_servicing_state_from_persisted(parsed: &ParsedBootDtInfo) -> anyhow
     invalidate_persisted_servicing_state(parsed)?.zero()
 }
 
+/// The host device tree pages at their fixed offset in the VTL2 config region.
+fn host_device_tree(config_ranges: &[MemoryRange]) -> MemoryRange {
+    use loader_defs::paravisor::PARAVISOR_CONFIG_DEVICE_TREE_PAGE_INDEX;
+    use loader_defs::paravisor::PARAVISOR_CONFIG_DEVICE_TREE_SIZE_PAGES;
+
+    let start = config_ranges.first().map_or(0, |range| range.start())
+        + PARAVISOR_CONFIG_DEVICE_TREE_PAGE_INDEX * HV_PAGE_SIZE;
+    MemoryRange::new(start..start + PARAVISOR_CONFIG_DEVICE_TREE_SIZE_PAGES * HV_PAGE_SIZE)
+}
+
 /// Reads the VTL 2 parameters from the config region and VTL2 reserved region,
 /// using the already parsed boot device tree.
 pub fn read_vtl2_params(
     parsed_openhcl_boot: ParsedBootDtInfo,
 ) -> anyhow::Result<(RuntimeParameters, MeasuredVtl2Info)> {
+    // Keep the host device tree if openhcl_boot kept it, so a kexec boot shim
+    // can rebuild the boot environment from it as a host-driven restart would.
     let mapping = Vtl2ParamsMap::new(&parsed_openhcl_boot.config_ranges, true)
-        .context("failed to map igvm parameters")?;
+        .context("failed to map igvm parameters")?
+        .keeping(host_device_tree(&parsed_openhcl_boot.config_ranges));
 
     // For the various ACPI tables, read the header to see how big the table
     // is, then read the exact table.

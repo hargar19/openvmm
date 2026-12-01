@@ -10,6 +10,9 @@ use crate::host_params::shim_params::ShimParams;
 use crate::memory::AddressSpaceManager;
 use crate::memory::AllocationPolicy;
 use crate::memory::AllocationType;
+use crate::single_threaded::OffStackRef;
+use crate::single_threaded::off_stack;
+use arrayvec::ArrayVec;
 use loader_defs::kexec::COMPOSITE_ALIGNMENT;
 use loader_defs::kexec::SIDECAR_REGION_IMAGE_SIZE;
 use loader_defs::kexec::SIDECAR_REGION_MIN_SIZE;
@@ -36,40 +39,40 @@ pub struct SidecarConfig<'a> {
     pub nodes: &'a [SidecarNodeOutput],
     pub start_reftime: u64,
     pub end_reftime: u64,
-    pub kexec: Option<KexecSidecarRegions>,
+    pub kexec: Option<KexecSidecarRegions<'a>>,
+    /// The exact CPU list for `boot_cpus=`, overriding the one derived from
+    /// the nodes and per-CPU state.
+    pub boot_cpus: Option<&'a str>,
 }
 
 /// Two reserved regions that guest-driven kexec alternates between, so a new
-/// sidecar never reuses memory the previous sidecar may still execute from.
-pub struct KexecSidecarRegions {
+/// sidecar never reuses memory the previous sidecar may still execute from,
+/// and the sidecar node layout a later kexec uses in either region.
+pub struct KexecSidecarRegions<'a> {
     pub regions: [MemoryRange; 2],
     pub image_size: u64,
-}
-
-impl KexecSidecarRegions {
-    /// Returns the region offset and size of each node's memory.
-    pub fn arenas<'a>(
-        &self,
-        nodes: &'a [SidecarNodeParams],
-    ) -> impl Iterator<Item = (u64, u64)> + use<'a> {
-        nodes.iter().scan(self.image_size, |offset, node| {
-            let size = sidecar_defs::required_memory(node.vp_count) as u64;
-            let arena = (*offset, size);
-            *offset += size;
-            Some(arena)
-        })
-    }
+    pub cpu_count: u32,
+    /// Base VP, VP count, region offset and size of each node.
+    pub chunks: &'a [[u64; 4]],
 }
 
 fn reserve_kexec_regions(
     address_space: &mut AddressSpaceManager,
+    num_cpus: usize,
     nodes: &[SidecarNodeParams],
-) -> Option<KexecSidecarRegions> {
-    let size = nodes
-        .iter()
-        .map(|node| sidecar_defs::required_memory(node.vp_count) as u64)
-        .sum::<u64>()
-        .checked_add(SIDECAR_REGION_IMAGE_SIZE)?
+) -> Option<KexecSidecarRegions<'static>> {
+    let chunks = OffStackRef::leak(off_stack!(
+        ArrayVec<[u64; 4], { sidecar_defs::MAX_NODES }>,
+        ArrayVec::new_const()
+    ));
+    chunks.clear();
+    let mut offset = SIDECAR_REGION_IMAGE_SIZE;
+    for node in nodes {
+        let size = sidecar_defs::required_memory(node.vp_count) as u64;
+        chunks.push([node.base_vp.into(), node.vp_count.into(), offset, size]);
+        offset += size;
+    }
+    let size = offset
         .max(SIDECAR_REGION_MIN_SIZE)
         .next_multiple_of(COMPOSITE_ALIGNMENT);
     let Some(mem) = address_space.allocate_aligned(
@@ -87,6 +90,8 @@ fn reserve_kexec_regions(
     Some(KexecSidecarRegions {
         regions: [first, second],
         image_size: SIDECAR_REGION_IMAGE_SIZE,
+        cpu_count: num_cpus as u32,
+        chunks,
     })
 }
 
@@ -108,6 +113,9 @@ impl core::fmt::Display for SidecarKernelCommandLine<'_> {
         // list every CPU that sidecar should NOT start.
         // Otherwise, list just the base VP of each sidecar node (default behavior).
         f.write_str("boot_cpus=")?;
+        if let Some(boot_cpus) = self.0.boot_cpus {
+            return f.write_str(boot_cpus);
+        }
         let mut comma = "";
         if self.0.per_cpu_state.per_cpu_state_specified {
             for (i, &starts) in self.0.per_cpu_state.sidecar_starts_cpu[..self.0.num_cpus]
@@ -329,7 +337,11 @@ pub fn start_sidecar<'a>(
         log::info!("sidecar: no nodes have sidecar-started APs; disabling sidecar");
         return None;
     }
-    let kexec = reserve_kexec_regions(address_space, &sidecar_params.nodes[..node_count]);
+    let kexec = reserve_kexec_regions(
+        address_space,
+        partition_info.cpus.len(),
+        &sidecar_params.nodes[..node_count],
+    );
 
     // SAFETY: the parameter blob is trusted.
     let sidecar_entry: extern "C" fn(&SidecarParams, &mut SidecarOutput) -> bool =
@@ -360,6 +372,7 @@ pub fn start_sidecar<'a>(
         nodes: &nodes[..node_count],
         per_cpu_state: &sidecar_params.initial_state,
         kexec,
+        boot_cpus: None,
     };
     log::info!(
         "sidecar: boot_cpus parameter: {}",

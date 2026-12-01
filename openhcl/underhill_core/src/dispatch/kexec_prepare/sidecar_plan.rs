@@ -14,7 +14,6 @@ use loader_defs::kexec::SIDECAR_DT_CPU_COUNT;
 use loader_defs::kexec::SIDECAR_DT_IMAGE_SIZE;
 use loader_defs::kexec::SIDECAR_DT_NODE_NAME;
 use loader_defs::kexec::SIDECAR_DT_REGIONS;
-use loader_defs::kexec::SIDECAR_PLAN_FLAG_LOGGING;
 use loader_defs::kexec::SidecarPlan;
 use loader_defs::kexec::SidecarPlanChunk;
 use std::ops::Range;
@@ -26,12 +25,13 @@ const SIDECAR_COMPATIBLE: &[u8] = b"microsoft,openhcl-sidecar";
 pub(crate) struct SidecarStaging {
     pub plan: Box<SidecarPlan>,
     pub record_gpa: u64,
+    /// Both reserved kexec sidecar regions, which the successor keeps.
+    pub regions: [Range<u64>; 2],
 }
 
 struct Property<'a> {
     name: &'a [u8],
     value: &'a [u8],
-    offset: usize,
 }
 
 struct Node<'a> {
@@ -76,26 +76,23 @@ fn c_string(data: &[u8], offset: usize) -> anyhow::Result<&[u8]> {
     Ok(&data[..len])
 }
 
-fn block(fdt: &[u8], offset: u32, size: u32) -> anyhow::Result<(usize, &[u8])> {
+fn block(fdt: &[u8], offset: u32, size: u32) -> anyhow::Result<&[u8]> {
     let start = offset as usize;
     let end = start
         .checked_add(size as usize)
         .context("device tree block overflow")?;
-    Ok((
-        start,
-        fdt.get(start..end)
-            .context("device tree block out of bounds")?,
-    ))
+    fdt.get(start..end)
+        .context("device tree block out of bounds")
 }
 
-/// Flatten the structure block, recording each property's absolute offset.
+/// Flatten the structure block.
 fn parse_nodes(fdt: &[u8]) -> anyhow::Result<Vec<Node<'_>>> {
     ensure!(be_u32(fdt, 0)? == 0xd00dfeed, "invalid device tree magic");
     let total = be_u32(fdt, 4)? as usize;
     ensure!(total <= fdt.len(), "truncated device tree");
     let fdt = &fdt[..total];
-    let (struct_base, structure) = block(fdt, be_u32(fdt, 8)?, be_u32(fdt, 36)?)?;
-    let (_, strings) = block(fdt, be_u32(fdt, 12)?, be_u32(fdt, 32)?)?;
+    let structure = block(fdt, be_u32(fdt, 8)?, be_u32(fdt, 36)?)?;
+    let strings = block(fdt, be_u32(fdt, 12)?, be_u32(fdt, 32)?)?;
     let mut nodes: Vec<Node<'_>> = Vec::new();
     let mut stack = Vec::new();
     let mut cursor = 0;
@@ -124,11 +121,7 @@ fn parse_nodes(fdt: &[u8]) -> anyhow::Result<Vec<Node<'_>>> {
                     .get(start..start + len)
                     .context("truncated device tree property")?;
                 let node = *stack.last().context("property outside node")?;
-                nodes[node].properties.push(Property {
-                    name,
-                    value,
-                    offset: struct_base + start,
-                });
+                nodes[node].properties.push(Property { name, value });
                 cursor = (start + len).next_multiple_of(4);
             }
             4 => {}
@@ -144,11 +137,11 @@ fn region_index(regions: &[Range<u64>; 2], address: u64) -> Option<usize> {
     regions.iter().position(|region| region.contains(&address))
 }
 
-/// Build a plan from the device tree that kexec will carry to the successor,
-/// targeting the reserved region whose memory no running VP can reference.
+/// Build a plan from the running boot device tree, targeting the reserved
+/// region whose memory no running VP can reference.
 ///
 /// Returns `None` if the running boot did not reserve kexec sidecar regions.
-pub(crate) fn plan(fdt: &[u8], enable_logging: bool) -> anyhow::Result<Option<SidecarStaging>> {
+pub(crate) fn plan(fdt: &[u8]) -> anyhow::Result<Option<SidecarStaging>> {
     let nodes = parse_nodes(fdt)?;
     let Some(kexec) = nodes
         .iter()
@@ -199,22 +192,23 @@ pub(crate) fn plan(fdt: &[u8], enable_logging: bool) -> anyhow::Result<Option<Si
         let reg = node.property("reg").context("sidecar node lacks reg")?;
         let values = be_u64s(reg.value)?;
         ensure!(values.len() == 4, "sidecar reg is not four cells");
-        regs.push((reg.offset, values[0]));
+        regs.push(values[0]);
     }
+    // After a kexec that started only some planned nodes, the layout still
+    // lists all of them.
     ensure!(
-        regs.len() == chunks.len() / 4,
+        regs.len() <= chunks.len() / 4,
         "{} sidecar nodes for {} kexec chunks",
         regs.len(),
         chunks.len() / 4
     );
 
     // The running sidecar is either the boot-shim one or in one of the regions.
-    let active = regs
-        .first()
-        .and_then(|&(_, ctrl)| region_index(&regions, ctrl));
+    // If no node runs, Linux started every CPU and both regions are free.
+    let active = regs.first().and_then(|&ctrl| region_index(&regions, ctrl));
     ensure!(
         regs.iter()
-            .all(|&(_, ctrl)| region_index(&regions, ctrl) == active),
+            .all(|&ctrl| region_index(&regions, ctrl) == active),
         "sidecar nodes span multiple regions"
     );
     let target = &regions[if active == Some(0) { 1 } else { 0 }];
@@ -222,11 +216,6 @@ pub(crate) fn plan(fdt: &[u8], enable_logging: bool) -> anyhow::Result<Option<Si
     let mut plan = SidecarPlan::new_box_zeroed().map_err(|_| anyhow::anyhow!("out of memory"))?;
     plan.magic = SidecarPlan::MAGIC;
     plan.version = SidecarPlan::VERSION;
-    plan.flags = if enable_logging {
-        SIDECAR_PLAN_FLAG_LOGGING
-    } else {
-        0
-    };
     plan.region_base = target.start;
     plan.region_size = target.end - target.start;
     plan.image_size = image_size;
@@ -234,30 +223,29 @@ pub(crate) fn plan(fdt: &[u8], enable_logging: bool) -> anyhow::Result<Option<Si
         .checked_sub(PAGE_ALIGNMENT)
         .context("image-size too small")?;
     plan.cpu_count = cpu_count;
-    plan.chunk_count = regs.len() as u32;
+    plan.chunk_count = (chunks.len() / 4) as u32;
     // Room for an alternating CPU list; wider lists fall back to Linux-only.
     plan.boot_cpus_width = cpu_count
         .saturating_mul(2)
         .saturating_add(16)
         .clamp(64, 1024);
-    for ((chunk, values), &(reg_offset, _)) in plan
-        .chunks
-        .iter_mut()
-        .zip(chunks.chunks_exact(4))
-        .zip(&regs)
-    {
+    for (chunk, values) in plan.chunks.iter_mut().zip(chunks.chunks_exact(4)) {
         *chunk = SidecarPlanChunk {
             base_vp: values[0].try_into().context("invalid base VP")?,
             vp_count: values[1].try_into().context("invalid VP count")?,
             arena_offset: values[2],
             arena_size: values[3],
-            dt_reg_offset: reg_offset.try_into().context("device tree too large")?,
+            dt_reg_offset: 0,
             reserved: 0,
         };
     }
     ensure!(plan.validate(), "invalid kexec sidecar layout");
     let record_gpa = plan.region_base + plan.record_offset;
-    Ok(Some(SidecarStaging { plan, record_gpa }))
+    Ok(Some(SidecarStaging {
+        plan,
+        record_gpa,
+        regions,
+    }))
 }
 
 #[cfg(test)]
@@ -331,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_alternates_regions_and_locates_reg_cells() {
+    fn plan_alternates_regions() {
         let arena = |region: usize, chunk: u64| {
             REGIONS[region * 2] + SIDECAR_REGION_IMAGE_SIZE + chunk * 0x10_0000
         };
@@ -341,31 +329,44 @@ mod tests {
             ([arena(1, 0), arena(1, 1)], 0),
         ] {
             let blob = fdt(&ctrl, 2);
-            let staging = plan(&blob, true).unwrap().unwrap();
+            let staging = plan(&blob).unwrap().unwrap();
             let plan = &staging.plan;
             assert_eq!(plan.region_base, REGIONS[target * 2]);
-            assert_eq!(plan.flags, SIDECAR_PLAN_FLAG_LOGGING);
+            assert_eq!(plan.flags, 0);
             assert_eq!(plan.boot_cpus_width, 144);
             assert_eq!(
                 staging.record_gpa,
                 plan.region_base + SIDECAR_REGION_IMAGE_SIZE - PAGE_ALIGNMENT
             );
-            for (chunk, ctrl) in plan.chunks().iter().zip(ctrl) {
-                let offset = chunk.dt_reg_offset as usize;
-                assert_eq!(blob[offset..offset + 8], ctrl.to_be_bytes());
-            }
+            assert_eq!(
+                staging.regions,
+                [
+                    REGIONS[0]..REGIONS[0] + REGIONS[1],
+                    REGIONS[2]..REGIONS[2] + REGIONS[3]
+                ]
+            );
             assert_eq!(plan.chunks()[1].base_vp, 32);
         }
     }
 
     #[test]
-    fn plan_rejects_inconsistent_device_tree() {
-        assert!(plan(&fdt(&[0x1000_0000], 2), false).is_err());
+    fn plan_keeps_layout_nodes_that_are_not_running() {
         let arena = REGIONS[0] + SIDECAR_REGION_IMAGE_SIZE;
-        assert!(plan(&fdt(&[arena, 0x1000_0000], 2), false).is_err());
+        for (ctrl, target) in [(&[arena][..], REGIONS[2]), (&[][..], REGIONS[0])] {
+            let staging = plan(&fdt(ctrl, 2)).unwrap().unwrap();
+            assert_eq!(staging.plan.region_base, target);
+            assert_eq!(staging.plan.chunks().len(), 2);
+        }
+    }
+
+    #[test]
+    fn plan_rejects_inconsistent_device_tree() {
+        assert!(plan(&fdt(&[0x1000_0000, 0x1010_0000], 1)).is_err());
+        let arena = REGIONS[0] + SIDECAR_REGION_IMAGE_SIZE;
+        assert!(plan(&fdt(&[arena, 0x1000_0000], 2)).is_err());
         let mut blob = fdt(&[0x1000_0000, 0x1010_0000], 2);
         blob[0] = 0;
-        assert!(plan(&blob, false).is_err());
+        assert!(plan(&blob).is_err());
     }
 
     #[test]
@@ -384,6 +385,6 @@ mod tests {
             .unwrap()
             .build(0)
             .unwrap();
-        assert!(plan(&buf[..len], false).unwrap().is_none());
+        assert!(plan(&buf[..len]).unwrap().is_none());
     }
 }

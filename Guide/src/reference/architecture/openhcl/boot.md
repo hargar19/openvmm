@@ -144,7 +144,7 @@ after the blackout endpoint has been captured.
 | `kernel_init` | Host: bootloader tail, kernel boot, init process, VMM and transport startup, through VM worker initialization entry. Kexec: the same from the bootstrap's jump to Linux. |
 | `kexec_prep` (kexec only) | Flush completion through the reboot request: serialization, state persistence, and sidecar preparation. |
 | `kexec_jump` (kexec only) | Reboot request through bootstrap entry: old-kernel shutdown, segment digest check, and segment relocation. |
-| `bootstrap` (kexec only) | Composite bootstrap entry through its jump to Linux; includes fresh sidecar startup. |
+| `bootstrap` (kexec only) | Composite bootstrap entry through its jump to Linux: the boot shim's steps, including fresh sidecar startup and building the command line and device tree. |
 | `kexec_jump_kernel_init` (kexec only) | Reboot request through VM worker initialization entry when no bootstrap times are reported. |
 | `handoff_kernel_init` (kexec only) | Flush completion through VM worker initialization entry when the predecessor recorded no reboot request time. |
 | `settings` | Read device platform settings and construct the thread pool. |
@@ -167,16 +167,14 @@ after the blackout endpoint has been captured.
 | `resume_wait` | Remaining worker setup and scheduling until VM start begins. |
 | `start` | Start state units through the existing blackout endpoint. |
 
-Kexec bypasses the full `openhcl_boot` run. Any retained bootloader
-timestamps describe an earlier boot and must not be used for this
-transition. The outgoing instance stores the reboot request time after the
-persisted servicing state. A composite image's bootstrap fills a padded
-`OPENHCL_KEXEC_BOOTSTRAP_TIMES=` command-line value with its entry and
-Linux handoff times, which reach the worker as an environment variable.
-Compare the sum of the kexec handoff phases with the sum of host
-servicing's `handoff`, `bootloader`, and `kernel_init`. Without a
-composite bootstrap, `kexec_jump_kernel_init` reports the remaining
-interval as one phase.
+After kexec, the composite bootstrap runs the boot shim instead of the
+host. The outgoing instance stores the reboot request time after the
+persisted servicing state. The bootstrap reports its entry and Linux handoff
+times as the device tree boot times, and logs the same `shim steps:` line
+without `initrd_crc`, which staging checks before VM stop. Compare the sum
+of the kexec handoff phases with the sum of host servicing's `handoff`,
+`bootloader`, and `kernel_init`. If no boot times are reported,
+`kexec_jump_kernel_init` reports the remaining interval as one phase.
 
 x86 `kexec_file_load` hashes every loaded segment before entering the new
 kernel, which costs about 4 ms per MiB in the unaccelerated purgatory. The

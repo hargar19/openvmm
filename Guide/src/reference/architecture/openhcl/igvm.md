@@ -88,14 +88,13 @@ running sidecar's reserved memory or adding sidecar to the root filesystem.
 The extractor checks private measured pages, bounds, nonoverlapping payload
 ranges, and a supported x64 ELF with a file-backed executable entry point.
 
-V2 remains readable for extraction tests, but a V2 sidecar payload cannot be
-staged: it lacks the incoming bootstrap required by V3.
+V1 through V3 remain readable for extraction tests, but only V4 can be
+staged: kexec requires the incoming bootstrap and its boot shim inputs.
 
 #### Bootstrap payload (V3)
 
-An x64 image with a custom binary and sidecar now emits
-`KexecPayloadDescriptorV3`. Its 80-byte layout retains the V2 prefix, sets
-the common `version` to `3`, and appends `bootstrap_base: u64` and
+`KexecPayloadDescriptorV3` has an 80-byte layout that retains the V2 prefix,
+sets the common `version` to `3`, and appends `bootstrap_base: u64` and
 `bootstrap_size: u64`. Both sidecar and bootstrap are required. The bootstrap
 is the raw `openhcl_boot` ELF from the same build. Its composite entry is
 advertised by a standard ELF note owned by `OPENHCL`, type `0x4f48434c`.
@@ -104,8 +103,26 @@ from the displacement field to that entry. Missing, duplicate, or invalid
 notes are rejected before stopping the VM. Older V3 bootstrap artifacts
 without this note must be rebuilt. Normal host boot is unchanged.
 
+#### Boot shim inputs (V4)
+
+An x64 image with a custom binary and sidecar emits
+`KexecPayloadDescriptorV4`. Its 96-byte layout retains the V3 prefix, sets
+the common `version` to `4`, and appends:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `command_line_base` | `u64` | GPA of the measured `ParavisorCommandLine` page before relocation. |
+| `shim_params_base` | `u64` | GPA of the boot shim's `ShimParamsRaw` page before relocation. |
+
+Before stopping the VM, OpenHCL checks that the static command line has a
+known policy and valid UTF-8, and that the initrd matches the boot shim's
+size and build-time CRC32, as the boot shim would during a host-driven
+restart.
+
 OpenVMM constructs a standard x64 `ET_EXEC` ELF on the kernel memfd. Its four
 `PT_LOAD` regions contain metadata/scratch, bootstrap, sidecar, and Linux.
+The metadata region also holds the sidecar plan, a `KexecBootRecord`, the
+incoming static command line page, and the bootstrap's heap.
 Each region starts at a 2 MiB-aligned relative address. Input load segments
 retain their byte offsets within each component, including valid unaligned
 segments; BSS and gaps are zero-filled. The separate initrd fd is unchanged.
@@ -116,7 +133,8 @@ Linux's boot parameters through its existing `RSI` argument. The ELF entry
 points to the advertised bootstrap stub. The stub selects composite startup;
 after stack/BSS/relocation setup, the bootstrap locates its relative metadata
 one 2 MiB region before its own base. It constructs and validates the physical
-handoff itself and passes the original boot parameters to Linux.
+handoff itself, and passes kexec's boot parameters to Linux after replacing
+their memory map, command line, and device tree.
 
 There is no kernel-recognized bundle header, companion loader, or special
 register ABI. The pre-existing raw-ELF, DTB, and VTL2 kexec support is still
@@ -131,10 +149,38 @@ trusted signing flow. Automatic composite signing is not implemented.
 ```admonish warning
 Fresh sidecar startup across kexec is experimental and has not been validated
 in a live transition. Both OpenHCL instances need the composite staging/entry
-implementation. The kernel needs the pre-existing ELF/DTB/VTL2 kexec support,
-the sidecar kexec preparation ioctls, and a sidecar driver that skips zeroed
-control pages.
+implementation. The kernel needs the pre-existing ELF/DTB/VTL2 kexec support
+and the sidecar kexec preparation ioctls.
 ```
+
+#### Rebuilding the boot environment
+
+The bootstrap runs the same `openhcl_boot` steps as a host-driven restart,
+from the incoming image, so changes to the boot shim's kernel parameters, the
+static command line, or the device tree format take effect on kexec:
+
+1. On non-isolated x64 VMs, every boot shim keeps the host device tree pages
+   reserved, and OpenHCL does not zero them with the rest of the
+   configuration region. The first kexec therefore requires the running
+   instance to have booted with such a boot shim, by cold boot or host
+   servicing.
+2. Before stopping the VM, OpenHCL builds a `KexecBootRecord` from its boot
+   device tree: the configuration region, reserved region, boot shim log
+   buffer, sidecar image area, persisted state region, the image range
+   containing them, VTL2 memory, and both kexec sidecar regions. These stay
+   in place, so the incoming image's fixed layout does not need to match.
+3. The bootstrap identity maps those regions and reads the host device tree,
+   the incoming static and host command lines, and the persisted topology. It
+   logs to the host serial port when one is configured, as a host-driven
+   restart does, and validates VP indexes.
+4. It keeps every sidecar range from the persisted topology reserved, since
+   VPs can still be halted in the previous sidecar, starts the fresh sidecar,
+   and builds the command line and the device tree. The command line adds
+   `OPENHCL_KEXEC_SERVICING=1` among its first parameters, because x64 Linux
+   keeps only the first 2047 bytes.
+5. It rebuilds the e820 map, points kexec's boot parameters at the new command
+   line, and adds the device tree to their setup data, keeping kexec's initrd,
+   KHO, and RNG seed setup data.
 
 #### Fresh sidecar across kexec
 
@@ -146,19 +192,20 @@ regions, so a new sidecar never reuses memory from which a VP of the previous
 sidecar may still execute.
 
 Before stopping the VM, OpenHCL reads `/sys/firmware/fdt`, selects the region
-the running sidecar does not use, and stores a `SidecarPlan` in the composite
-metadata region. The plan records each node's memory and the offset of its
-device-tree `reg` value. The command line carries a space-padded all-CPU
-`boot_cpus=` value. After save, OpenHCL writes a `SidecarRecord` of CPUs with
-restored NVMe interrupts into the target region.
+the running sidecar does not use, and stores a `SidecarPlan` with each node's
+memory in the composite metadata region. After save, OpenHCL writes a
+`SidecarRecord` of CPUs with restored NVMe interrupts into the target region.
 
 The bootstrap maps the target region, reads the record, and assigns nodes with
-the boot shim's rules. It copies the incoming sidecar into the region, starts
-it, retargets the carried device tree's sidecar nodes, and narrows
-`boot_cpus=` in place. Nodes it does not start get a zeroed control page,
-which the Linux sidecar driver skips. A missing record, an oversized CPU list,
-or a sidecar that does not fit leaves every CPU with Linux. Sidecar clears
-overlay and SynIC state that the previous kernel left on each VP it starts.
+the boot shim's rules. Sidecar does not start if the new command line disables
+it. Otherwise the bootstrap copies the incoming sidecar into the region, starts
+it, and lists every CPU it does not start in `boot_cpus=`. The rebuilt device
+tree describes the started nodes, both kexec regions, and every planned node,
+even ones this boot did not start, so a later kexec can use them again. With
+no node running, Linux started every CPU and either region can be the next
+target. A missing record, an oversized CPU list, or a sidecar that does not
+fit leaves every CPU with Linux. Sidecar clears overlay and SynIC state that
+the previous kernel left on each VP it starts.
 
 ### Delivery and transition
 
@@ -182,8 +229,9 @@ Before stopping the VM, OpenHCL writes the direct or composite ELF and initrd in
 separate anonymous, RAM-backed memfds using `sparse_mmap::alloc_shared_memory`.
 Owned `File` handles keep both descriptors alive through
 `kexec_sys::kexec_file_load` and close them automatically afterward, including
-on errors. No temporary filesystem paths are needed. The syscall uses the
-existing `CStr` command-line interface and `KEXEC_FILE_FORCE_DTB` flag.
+on errors. No temporary filesystem paths are needed. The syscall passes an
+empty command line and no flags; the bootstrap supplies the command line and
+device tree.
 The transition reuses the existing persisted-state
 memory for the successor's userspace restore; it does not package that state
 into a newly built initrd.

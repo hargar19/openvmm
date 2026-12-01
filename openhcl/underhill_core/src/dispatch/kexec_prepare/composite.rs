@@ -5,11 +5,15 @@
 
 use anyhow::Context;
 use anyhow::ensure;
+use loader_defs::kexec::BOOT_RECORD_OFFSET;
+use loader_defs::kexec::COMMAND_LINE_OFFSET;
 use loader_defs::kexec::COMPOSITE_ALIGNMENT;
 use loader_defs::kexec::COMPOSITE_ENTRY_MAGIC;
 use loader_defs::kexec::COMPOSITE_NOTE_NAME;
 use loader_defs::kexec::COMPOSITE_NOTE_TYPE;
 use loader_defs::kexec::CompositeHeader;
+use loader_defs::kexec::KexecBootRecord;
+use loader_defs::kexec::PAGE_ALIGNMENT;
 use loader_defs::kexec::SIDECAR_PLAN_OFFSET;
 use loader_defs::kexec::SidecarPlan;
 use object::LittleEndian as LE;
@@ -199,12 +203,22 @@ fn find_composite_entry(data: &[u8], header: &elf::FileHeader64<LE>) -> anyhow::
     entry.context("bootstrap lacks composite entry note; rebuild the incoming IGVM")
 }
 
+/// Compose the kernel, sidecar and bootstrap with the metadata the bootstrap
+/// needs: the sidecar plan, the running instance's boot record and the
+/// incoming static command line page.
 pub(super) fn stage(
     kernel: &[u8],
     sidecar: &[u8],
     bootstrap: &[u8],
     plan: Option<&SidecarPlan>,
+    record: &KexecBootRecord,
+    command_line: &[u8],
 ) -> anyhow::Result<File> {
+    ensure!(record.validate(), "invalid kexec boot record");
+    ensure!(
+        command_line.len() == PAGE_ALIGNMENT as usize,
+        "invalid command line page"
+    );
     let kernel = Image::parse(kernel, false, false).context("invalid Linux ELF")?;
     let sidecar = Image::parse(sidecar, true, false).context("invalid sidecar ELF")?;
     let bootstrap = Image::parse(bootstrap, true, true).context("invalid bootstrap ELF")?;
@@ -292,6 +306,8 @@ pub(super) fn stage(
         ensure!(plan.validate(), "invalid sidecar plan");
         file.write_all_at(plan.as_bytes(), ALIGN + SIDECAR_PLAN_OFFSET)?;
     }
+    file.write_all_at(record.as_bytes(), ALIGN + BOOT_RECORD_OFFSET)?;
+    file.write_all_at(command_line, ALIGN + COMMAND_LINE_OFFSET)?;
     bootstrap.write(&file, layout.bootstrap.base)?;
     sidecar.write(&file, layout.sidecar.base)?;
     kernel.write(&file, layout.kernel.base)?;
@@ -300,11 +316,29 @@ pub(super) fn stage(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::command_line_fixture;
     use super::super::tests::kernel_fixture;
+    use super::super::tests::record_fixture;
     use super::*;
     use std::io::Read;
     use test_with_tracing::test;
     use zerocopy::FromBytes;
+
+    fn stage(
+        kernel: &[u8],
+        sidecar: &[u8],
+        bootstrap: &[u8],
+        plan: Option<&SidecarPlan>,
+    ) -> anyhow::Result<File> {
+        super::stage(
+            kernel,
+            sidecar,
+            bootstrap,
+            plan,
+            &record_fixture(),
+            &command_line_fixture(),
+        )
+    }
 
     fn companion(note: bool) -> Vec<u8> {
         let mut bytes = kernel_fixture();
@@ -370,11 +404,23 @@ mod tests {
                     .all(|&byte| byte == 0)
             );
         }
-        assert!(
-            loaded[size_of::<CompositeHeader>()..ALIGN as usize]
-                .iter()
-                .all(|&byte| byte == 0)
+        let record = BOOT_RECORD_OFFSET as usize;
+        let command_line = COMMAND_LINE_OFFSET as usize;
+        assert_eq!(
+            &loaded[record..record + size_of::<KexecBootRecord>()],
+            record_fixture().as_bytes()
         );
+        assert_eq!(
+            &loaded[command_line..command_line + PAGE_ALIGNMENT as usize],
+            command_line_fixture().as_slice()
+        );
+        for (start, end) in [
+            (size_of::<CompositeHeader>(), record),
+            (record + size_of::<KexecBootRecord>(), command_line),
+            (command_line + PAGE_ALIGNMENT as usize, ALIGN as usize),
+        ] {
+            assert!(loaded[start..end].iter().all(|&byte| byte == 0));
+        }
         assert_eq!(
             layout.relocate(0x400000000, 0x10010).unwrap().boot_params,
             0x10010
@@ -477,5 +523,34 @@ mod tests {
         assert_eq!(bytes, plan.as_bytes());
         plan.magic = 0;
         assert!(stage(&parts.0, &parts.1, &parts.2, Some(&plan)).is_err());
+    }
+
+    #[test]
+    fn composite_rejects_invalid_boot_inputs() {
+        let parts = (kernel_fixture(), companion(false), companion(true));
+        let mut record = record_fixture();
+        record.magic = 0;
+        assert!(
+            super::stage(
+                &parts.0,
+                &parts.1,
+                &parts.2,
+                None,
+                &record,
+                &command_line_fixture()
+            )
+            .is_err()
+        );
+        assert!(
+            super::stage(
+                &parts.0,
+                &parts.1,
+                &parts.2,
+                None,
+                &record_fixture(),
+                &[0; 16]
+            )
+            .is_err()
+        );
     }
 }

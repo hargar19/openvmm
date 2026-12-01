@@ -513,6 +513,46 @@ fn add_common_ranges<'a, I: Iterator<Item = MemoryRange>>(
     builder
 }
 
+/// Whether the host device tree pages stay reserved after boot.
+///
+/// Non-isolated x64 VMs can restart VTL2 with a guest-driven kexec, whose boot
+/// shim rebuilds the boot environment from the same host device tree that a
+/// host-driven restart would provide.
+fn keeps_host_device_tree(isolation: IsolationType) -> bool {
+    cfg!(target_arch = "x86_64") && isolation == IsolationType::None
+}
+
+/// Returns the VTL2 config ranges to reserve.
+///
+/// Unless [`keeps_host_device_tree`], the host provided device tree is marked
+/// as normal ram, as the bootshim is responsible for constructing anything
+/// usermode needs from it, and passing it via the device tree provided to the
+/// kernel.
+fn vtl2_config_ranges(params: &ShimParams) -> impl Iterator<Item = MemoryRange> + use<> {
+    let config = MemoryRange::new(
+        params.parameter_region_start
+            ..(params.parameter_region_start + params.parameter_region_size),
+    );
+    let device_tree = MemoryRange::try_new(params.dt_start()..params.dt_start() + params.dt_size())
+        .expect("range is valid");
+    let reclaim = if keeps_host_device_tree(params.isolation_type) {
+        log::info!(
+            "keeping device tree memory {:x}-{:x}",
+            device_tree.start(),
+            device_tree.end()
+        );
+        None
+    } else {
+        log::info!(
+            "reclaim device tree memory {:x}-{:x}",
+            device_tree.start(),
+            device_tree.end()
+        );
+        Some(device_tree)
+    };
+    subtract_ranges([config], reclaim)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct PartitionTopology {
     vtl2_ram: &'static [MemoryEntry],
@@ -663,21 +703,8 @@ fn topology_from_host_dt(
         )
     };
 
-    // The host provided device tree is marked as normal ram, as the
-    // bootshim is responsible for constructing anything usermode needs from
-    // it, and passing it via the device tree provided to the kernel.
-    let reclaim_base = params.dt_start();
-    let reclaim_end = params.dt_start() + params.dt_size();
-    let vtl2_config_region_reclaim =
-        MemoryRange::try_new(reclaim_base..reclaim_end).expect("range is valid");
-
-    log::info!("reclaim device tree memory {reclaim_base:x}-{reclaim_end:x}");
-
     // Initialize the address space manager with fixed at build time ranges.
-    let vtl2_config_region = MemoryRange::new(
-        params.parameter_region_start
-            ..(params.parameter_region_start + params.parameter_region_size),
-    );
+    let vtl2_config = vtl2_config_ranges(params);
 
     // NOTE: Size the region as 64 pages (256KB). This must be large enough to
     // hold the topology protobuf and the servicing state payload for kexec.
@@ -696,7 +723,7 @@ fn topology_from_host_dt(
         &vtl2_ram,
         params.used,
         persisted_state_region,
-        subtract_ranges([vtl2_config_region], [vtl2_config_region_reclaim]),
+        vtl2_config,
     );
 
     address_space_builder = add_common_ranges(params, address_space_builder);
@@ -881,27 +908,12 @@ fn topology_from_persisted_state(
     let persisted_state_region =
         MemoryRange::new(persisted_header.range.start()..persisted_servicing.range.end());
 
-    // The host provided device tree is marked as normal ram, as the
-    // bootshim is responsible for constructing anything usermode needs from
-    // it, and passing it via the device tree provided to the kernel.
-    let reclaim_base = params.dt_start();
-    let reclaim_end = params.dt_start() + params.dt_size();
-    let vtl2_config_region_reclaim =
-        MemoryRange::try_new(reclaim_base..reclaim_end).expect("range is valid");
-
-    log::info!("reclaim device tree memory {reclaim_base:x}-{reclaim_end:x}");
-
-    let vtl2_config_region = MemoryRange::new(
-        params.parameter_region_start
-            ..(params.parameter_region_start + params.parameter_region_size),
-    );
-
     let mut address_space_builder = AddressSpaceManagerBuilder::new(
         address_space,
         &vtl2_ram,
         params.used,
         persisted_state_region,
-        subtract_ranges([vtl2_config_region], [vtl2_config_region_reclaim]),
+        vtl2_config_ranges(params),
     );
 
     // NOTE: The only other region we take from the previous instance is any
@@ -917,6 +929,26 @@ fn topology_from_persisted_state(
     });
 
     address_space_builder = address_space_builder.with_pool_ranges(pool_ranges);
+
+    // After kexec, APs can still be halted in the predecessor's sidecar memory
+    // until Linux or the new sidecar starts them, and the next sidecar runs
+    // from one of the reserved kexec regions. Keep all of it reserved.
+    if params.kexec_boot {
+        let sidecar_ranges = OffStackRef::leak(off_stack!(
+            ArrayVec<MemoryRange, { sidecar_defs::MAX_NODES + 1 }>,
+            ArrayVec::new_const()
+        ));
+        sidecar_ranges.clear();
+        for entry in partition_memory
+            .iter()
+            .filter(|entry| entry.vtl_type == MemoryVtlType::VTL2_SIDECAR_NODE)
+        {
+            sidecar_ranges
+                .try_push(entry.range)
+                .expect("too many persisted sidecar ranges");
+        }
+        address_space_builder = address_space_builder.with_sidecar_ranges(sidecar_ranges);
+    }
 
     // As described above, other ranges come from this current boot.
     address_space_builder = add_common_ranges(params, address_space_builder);
@@ -1050,6 +1082,12 @@ impl PartitionInfo {
             "read_from_dt: persisted_state_header present={}, sidecar={:?}",
             persisted_state_header.is_some(),
             options.sidecar,
+        );
+        // A kexec boot runs in memory the predecessor still owns, so it must
+        // not allocate a fresh layout.
+        assert!(
+            persisted_state_header.is_some() || !params.kexec_boot,
+            "kexec boot without a persisted state header"
         );
         let (topology, sidecar_excluded_cpus) = if let Some(header) = persisted_state_header {
             log::info!("found persisted state header");

@@ -175,6 +175,7 @@ enum KexecPayload {
     #[cfg(test)]
     V2(KexecPayloadDescriptorV2),
     V3(KexecPayloadDescriptorV3),
+    V4(KexecPayloadDescriptorV4),
 }
 
 impl KexecPayload {
@@ -184,6 +185,7 @@ impl KexecPayload {
             #[cfg(test)]
             Self::V2(_) => KexecPayloadDescriptorV2::VERSION,
             Self::V3(_) => KexecPayloadDescriptorV3::VERSION,
+            Self::V4(_) => KexecPayloadDescriptorV4::VERSION,
         }
     }
 
@@ -193,6 +195,23 @@ impl KexecPayload {
             #[cfg(test)]
             Self::V2(descriptor) => descriptor.as_bytes(),
             Self::V3(descriptor) => descriptor.as_bytes(),
+            Self::V4(descriptor) => descriptor.as_bytes(),
+        }
+    }
+
+    /// Adds the boot shim's command line and parameter pages to a descriptor
+    /// carrying a kexec boot shim.
+    fn with_boot_pages(self, command_line_base: u64, shim_params_base: u64) -> Self {
+        match self {
+            Self::V3(mut common) => {
+                common.common.common.version = KexecPayloadDescriptorV4::VERSION;
+                Self::V4(KexecPayloadDescriptorV4 {
+                    common,
+                    command_line_base,
+                    shim_params_base,
+                })
+            }
+            other => other,
         }
     }
 }
@@ -633,6 +652,9 @@ where
     )?;
 
     offset += HV_PAGE_SIZE;
+
+    let kexec_payload =
+        kexec_payload.map(|payload| payload.with_boot_pages(cmdline_base, boot_params_base));
 
     // Reserve space for the VTL2 reserved region.
     let reserved_region_size = PARAVISOR_RESERVED_VTL2_PAGE_COUNT_MAX * HV_PAGE_SIZE;
@@ -2006,5 +2028,34 @@ mod product_policy_tests {
             assert_eq!(decoded.as_bytes(), descriptor.as_bytes());
             assert!(tail.iter().all(|&byte| byte == 0));
         }
+    }
+
+    #[test]
+    fn bootstrap_descriptor_carries_boot_pages() {
+        let v3 = KexecPayloadDescriptorV3 {
+            common: KexecPayloadDescriptorV2 {
+                common: KexecPayloadDescriptor {
+                    version: KexecPayloadDescriptorV3::VERSION,
+                    ..payload_descriptor()
+                },
+                sidecar_base: 0x103000,
+                sidecar_size: 4099,
+            },
+            bootstrap_base: 0x105000,
+            bootstrap_size: 8191,
+        };
+        let payload = KexecPayload::V3(v3).with_boot_pages(0x200000, 0x201000);
+        assert_eq!(payload.version(), KexecPayloadDescriptorV4::VERSION);
+        let region =
+            build_measured_vtl2_config_region(empty_config(), None, Some(payload)).unwrap();
+        let offset = kexec_payload_descriptor_offset_for_version(0, 4).unwrap();
+        let (decoded, _) = KexecPayloadDescriptorV4::ref_from_prefix(&region[offset..]).unwrap();
+        assert_eq!(decoded.common.common.common.version, 4);
+        assert_eq!(decoded.common.bootstrap_base, 0x105000);
+        assert_eq!(decoded.command_line_base, 0x200000);
+        assert_eq!(decoded.shim_params_base, 0x201000);
+
+        let v1 = KexecPayload::V1(payload_descriptor()).with_boot_pages(0x200000, 0x201000);
+        assert_eq!(v1.version(), KexecPayloadDescriptor::VERSION);
     }
 }

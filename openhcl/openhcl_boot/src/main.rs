@@ -220,6 +220,12 @@ fn build_kernel_command_line(
         write!(cmdline, "{p} ")?;
     }
 
+    // Tell the worker to restore from persisted memory. Keep it among the first
+    // parameters: x64 Linux keeps only the first 2047 bytes of the command line.
+    if params.kexec_boot {
+        write!(cmdline, "OPENHCL_KEXEC_SERVICING=1 ")?;
+    }
+
     const HARDWARE_ISOLATED_KERNEL_PARAMETERS: &[&str] = &[
         // Even with iommu=off, the SWIOTLB is still allocated on AARCH64
         // (iommu=off ignored entirely), and CVMs (memory encryption forces it
@@ -417,6 +423,12 @@ mod x86_boot {
         OutOfE820Entries,
     }
 
+    /// Storage for e820 entries beyond the boot parameters, shared by
+    /// host-driven and kexec boots.
+    pub fn e820_ext() -> &'static mut E820Ext {
+        OffStackRef::leak(off_stack!(E820Ext, zeroed()))
+    }
+
     /// Build the e820 map for the kernel representing usable VTL2 ram.
     pub fn build_e820_map(
         boot_params: &mut boot_params,
@@ -495,7 +507,7 @@ mod x86_boot {
         boot_params.hdr.ramdisk_size = (initrd_len as u32).into();
         boot_params.ext_ramdisk_size = (initrd_len >> 32) as u32;
 
-        let e820_ext = OffStackRef::leak(off_stack!(E820Ext, zeroed()));
+        let e820_ext = e820_ext();
 
         let used_ext = build_e820_map(boot_params, e820_ext, address_space)
             .expect("building e820 map must succeed");
@@ -654,14 +666,37 @@ fn build_initrd_crc_diagnostic(p: &ShimParams, first_computed_crc: u32) -> Array
     buf
 }
 
-fn shim_main(shim_params_raw_offset: isize) -> ! {
-    let p = shim_parameters(shim_params_raw_offset);
-    if p.isolation_type == IsolationType::None {
-        enable_enlightened_panic();
-    }
+/// The VTL2 address space, shared by host-driven and kexec boots.
+fn boot_address_space() -> &'static mut AddressSpaceManager {
+    OffStackRef::leak(off_stack!(
+        AddressSpaceManager,
+        AddressSpaceManager::new_const()
+    ))
+}
 
+/// The kernel command line, shared by host-driven and kexec boots.
+fn kernel_cmdline() -> &'static mut ArrayString<COMMAND_LINE_SIZE> {
+    OffStackRef::leak(off_stack!(
+        ArrayString<COMMAND_LINE_SIZE>,
+        ArrayString::new_const()
+    ))
+}
+
+/// The kernel device tree, shared by host-driven and kexec boots.
+fn kernel_fdt() -> &'static mut Fdt {
+    let fdt = OffStackRef::leak(off_stack!(Fdt, zeroed()));
+    fdt.header.len = fdt.data.len() as u32;
+    fdt.header.ty = SETUP_DTB;
+    fdt
+}
+
+/// Reference times at the end of each boot shim step (INSTRUMENTATION only).
+type StepTimes = ArrayVec<(&'static str, Option<u64>), 8>;
+
+/// Enable the in-memory log and the global logger.
+fn init_logging(p: &ShimParams) {
     #[cfg(feature = "cvm_boot_log")]
-    arch::initialize_serial_io(&p);
+    arch::initialize_serial_io(p);
 
     // Enable the in-memory log.
     boot_logger_memory_init(p.log_buffer);
@@ -670,46 +705,41 @@ fn shim_main(shim_params_raw_offset: isize) -> ! {
     log::set_logger(&boot_logger::BOOT_LOGGER).unwrap();
     // TODO: allow overriding filter at runtime
     log::set_max_level(log::LevelFilter::Info);
+}
 
-    let boot_reftime = get_ref_time(p.isolation_type);
+/// The partition, read the same way for host-driven and kexec boots.
+struct BootPartition {
+    partition_info: &'static PartitionInfo,
+    can_trust_host: bool,
+    is_confidential_debug: bool,
+}
 
-    // The support code for the fast hypercalls does not set
-    // the Guest ID if it is not set yet as opposed to the slow
-    // hypercall code path where that is done automatically.
-    // Thus the fast hypercalls will fail as the the Guest ID has
-    // to be set first hence initialize hypercall support
-    // explicitly.
-    if !p.isolation_type.is_hardware_isolated() {
-        hvcall().initialize();
-    }
-
+/// Read the partition from the host device tree and, after servicing, the
+/// persisted topology. Enables logging to the host provided serial port and
+/// prepares VTL2 memory and VPs.
+fn read_partition(
+    p: &ShimParams,
+    address_space: &mut AddressSpaceManager,
+    step_times: &mut StepTimes,
+) -> BootPartition {
     let mut static_options = BootCommandLineOptions::new();
     if let Some(cmdline) = p.command_line().command_line() {
         static_options.parse(cmdline);
     }
 
-    // INSTRUMENTATION: time each shim step between the boot_times endpoints.
-    let mut step_times = ArrayVec::<(&str, Option<u64>), 8>::new();
-    step_times.push(("start", boot_reftime));
-
     let static_confidential_debug = static_options.confidential_debug;
     let can_trust_host = p.isolation_type == IsolationType::None || static_confidential_debug;
 
-    let mut dt_storage = off_stack!(PartitionInfo, PartitionInfo::new());
-    let address_space = OffStackRef::leak(off_stack!(
-        AddressSpaceManager,
-        AddressSpaceManager::new_const()
-    ));
-    let partition_info = match PartitionInfo::read_from_dt(
-        &p,
-        &mut dt_storage,
+    let partition_info = OffStackRef::leak(off_stack!(PartitionInfo, PartitionInfo::new()));
+    if let Err(e) = PartitionInfo::read_from_dt(
+        p,
+        partition_info,
         address_space,
         static_options,
         can_trust_host,
     ) {
-        Ok(val) => val,
-        Err(e) => panic!("unable to read device tree params {:?}", e),
-    };
+        panic!("unable to read device tree params {:?}", e);
+    }
 
     // Enable logging ASAP. This is fine even when isolated, as we don't have
     // any access to secrets in the boot shim.
@@ -755,7 +785,7 @@ fn shim_main(shim_params_raw_offset: isize) -> ! {
     }
 
     // Rebind partition_info as no longer mutable.
-    let partition_info: &PartitionInfo = partition_info;
+    let partition_info: &'static PartitionInfo = partition_info;
 
     if partition_info.cpus.is_empty() {
         panic!("no cpus");
@@ -763,11 +793,124 @@ fn shim_main(shim_params_raw_offset: isize) -> ! {
 
     validate_vp_hw_ids(partition_info);
 
-    setup_vtl2_memory(&p, partition_info, address_space);
+    setup_vtl2_memory(p, partition_info, address_space);
     setup_vtl2_vp(partition_info);
 
-    verify_imported_regions_hash(&p);
+    verify_imported_regions_hash(p);
     step_times.push(("setup", get_ref_time(p.isolation_type)));
+
+    BootPartition {
+        partition_info,
+        can_trust_host,
+        is_confidential_debug,
+    }
+}
+
+/// Write the kernel's device tree, after checking that every imported region
+/// outside VTL2 RAM was accepted at launch.
+fn write_kernel_dt(
+    buffer: &mut [u8],
+    p: &ShimParams,
+    partition_info: &PartitionInfo,
+    address_space: &AddressSpaceManager,
+    initrd: core::ops::Range<u64>,
+    cmdline: &ArrayString<COMMAND_LINE_SIZE>,
+    sidecar: Option<&SidecarConfig<'_>>,
+    kexec_sidecar: Option<&sidecar::KexecSidecarRegions<'_>>,
+    boot_times: Option<BootTimes>,
+) {
+    // Validate that no imported regions that are pending are not part of vtl2
+    // ram.
+    for (range, result) in walk_ranges(
+        partition_info.vtl2_ram.iter().map(|r| (r.range, ())),
+        p.imported_regions(),
+    ) {
+        match result {
+            RangeWalkResult::Neither | RangeWalkResult::Left(_) | RangeWalkResult::Both(_, _) => {}
+            RangeWalkResult::Right(accepted) => {
+                // Ranges that are not a part of VTL2 ram must have been
+                // preaccepted, as usermode expect that to be the case.
+                assert!(
+                    accepted,
+                    "range {:#x?} not in vtl2 ram was not preaccepted at launch",
+                    range
+                );
+            }
+        }
+    }
+
+    write_dt(
+        buffer,
+        partition_info,
+        address_space,
+        p.imported_regions().map(|r| {
+            // Discard if the range was previously pending - the bootloader has
+            // accepted all pending ranges.
+            //
+            // NOTE: No VTL0 memory today is marked as pending. The check above
+            // validates that, and this code may need to change if this becomes
+            // no longer true.
+            r.0
+        }),
+        initrd,
+        cmdline,
+        sidecar,
+        kexec_sidecar,
+        boot_times,
+        p.isolation_type,
+    )
+    .unwrap();
+}
+
+/// Final checks and teardown before jumping to the kernel.
+#[cfg_attr(not(feature = "cvm_boot_log"), expect(unused_variables))]
+fn exit_boot_shim(p: &ShimParams) {
+    rt::verify_stack_cookie();
+
+    log::info!("uninitializing hypercalls");
+    #[cfg(not(feature = "cvm_boot_log"))]
+    log::info!("about to jump to kernel");
+
+    hvcall().uninitialize();
+
+    #[cfg(feature = "cvm_boot_log")]
+    {
+        log::info!("uninitializing serial io");
+        log::info!("about to jump to kernel");
+        arch::uninitialize_serial_io(p);
+    }
+}
+
+fn shim_main(shim_params_raw_offset: isize) -> ! {
+    let p = shim_parameters(shim_params_raw_offset);
+    if p.isolation_type == IsolationType::None {
+        enable_enlightened_panic();
+    }
+
+    init_logging(&p);
+
+    let boot_reftime = get_ref_time(p.isolation_type);
+
+    // The support code for the fast hypercalls does not set
+    // the Guest ID if it is not set yet as opposed to the slow
+    // hypercall code path where that is done automatically.
+    // Thus the fast hypercalls will fail as the the Guest ID has
+    // to be set first hence initialize hypercall support
+    // explicitly.
+    if !p.isolation_type.is_hardware_isolated() {
+        hvcall().initialize();
+    }
+
+    // INSTRUMENTATION: time each shim step between the boot_times endpoints.
+    let mut step_times = StepTimes::new();
+    step_times.push(("start", boot_reftime));
+
+    let address_space = boot_address_space();
+    let BootPartition {
+        partition_info,
+        can_trust_host,
+        is_confidential_debug,
+    } = read_partition(&p, address_space, &mut step_times);
 
     let mut sidecar_params = off_stack!(PageAlign<SidecarParams>, zeroed());
     let mut sidecar_output = off_stack!(PageAlign<SidecarOutput>, zeroed());
@@ -783,10 +926,10 @@ fn shim_main(shim_params_raw_offset: isize) -> ! {
     // Rebind address_space as no longer mutable.
     let address_space: &AddressSpaceManager = address_space;
 
-    let mut cmdline = off_stack!(ArrayString<COMMAND_LINE_SIZE>, ArrayString::new_const());
+    let cmdline = kernel_cmdline();
     build_kernel_command_line(BuildKernelCommandLineParams {
         params: &p,
-        cmdline: &mut cmdline,
+        cmdline,
         partition_info,
         can_trust_host,
         is_confidential_debug,
@@ -795,9 +938,7 @@ fn shim_main(shim_params_raw_offset: isize) -> ! {
     })
     .unwrap();
 
-    let mut fdt = off_stack!(Fdt, zeroed());
-    fdt.header.len = fdt.data.len() as u32;
-    fdt.header.ty = SETUP_DTB;
+    let fdt = kernel_fdt();
 
     #[cfg(target_arch = "x86_64")]
     let mut setup_data_tail = &mut fdt.header;
@@ -839,7 +980,7 @@ fn shim_main(shim_params_raw_offset: isize) -> ! {
     let boot_params = x86_boot::build_boot_params(
         address_space,
         initrd.clone(),
-        &cmdline,
+        cmdline,
         setup_data_head,
         &mut setup_data_tail,
     );
@@ -854,61 +995,19 @@ fn shim_main(shim_params_raw_offset: isize) -> ! {
     step_times.push(("boot_params", boot_times.as_ref().map(|times| times.end)));
     log_step_times(&step_times, p.initrd_size);
 
-    // Validate that no imported regions that are pending are not part of vtl2
-    // ram.
-    for (range, result) in walk_ranges(
-        partition_info.vtl2_ram.iter().map(|r| (r.range, ())),
-        p.imported_regions(),
-    ) {
-        match result {
-            RangeWalkResult::Neither | RangeWalkResult::Left(_) | RangeWalkResult::Both(_, _) => {}
-            RangeWalkResult::Right(accepted) => {
-                // Ranges that are not a part of VTL2 ram must have been
-                // preaccepted, as usermode expect that to be the case.
-                assert!(
-                    accepted,
-                    "range {:#x?} not in vtl2 ram was not preaccepted at launch",
-                    range
-                );
-            }
-        }
-    }
-
-    write_dt(
+    write_kernel_dt(
         &mut fdt.data,
+        &p,
         partition_info,
         address_space,
-        p.imported_regions().map(|r| {
-            // Discard if the range was previously pending - the bootloader has
-            // accepted all pending ranges.
-            //
-            // NOTE: No VTL0 memory today is marked as pending. The check above
-            // validates that, and this code may need to change if this becomes
-            // no longer true.
-            r.0
-        }),
         initrd,
-        &cmdline,
+        cmdline,
         sidecar.as_ref(),
+        sidecar.as_ref().and_then(|sidecar| sidecar.kexec.as_ref()),
         boot_times,
-        p.isolation_type,
-    )
-    .unwrap();
+    );
 
-    rt::verify_stack_cookie();
-
-    log::info!("uninitializing hypercalls");
-    #[cfg(not(feature = "cvm_boot_log"))]
-    log::info!("about to jump to kernel");
-
-    hvcall().uninitialize();
-
-    #[cfg(feature = "cvm_boot_log")]
-    {
-        log::info!("uninitializing serial io");
-        log::info!("about to jump to kernel");
-        arch::uninitialize_serial_io(&p);
-    }
+    exit_boot_shim(&p);
 
     cfg_if::cfg_if! {
         if #[cfg(target_arch = "x86_64")] {
@@ -1096,6 +1195,7 @@ mod test {
             &ArrayString::from("test").unwrap_or_default(),
             None,
             None,
+            None,
             IsolationType::None,
         )
         .unwrap();
@@ -1170,6 +1270,7 @@ mod test {
             &ArrayString::from("test").unwrap_or_default(),
             None,
             None,
+            None,
             IsolationType::None,
         )
         .unwrap();
@@ -1197,6 +1298,7 @@ mod test {
             [],
             0..0,
             &ArrayString::from("test").unwrap_or_default(),
+            None,
             None,
             None,
             IsolationType::None,

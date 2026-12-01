@@ -8975,6 +8975,7 @@ dependencies = [
  "chipset_legacy",
  "chipset_resources",
  "closeable_mutex",
+ "crc32fast",
  "cvm_tracing",
  "debug_ptr",
  "debug_worker_defs",

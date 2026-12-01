@@ -26,11 +26,128 @@ pub const COMPOSITE_ENTRY_MAGIC: u64 = u64::from_le_bytes(*b"OHCLCE01");
 pub const COMPOSITE_NOTE_TYPE: u32 = 0x4f48434c;
 /// ELF note owner, including the terminating NUL.
 pub const COMPOSITE_NOTE_NAME: &[u8] = b"OPENHCL\0";
-/// Space-padded command-line parameter the bootstrap fills with its entry and
-/// Linux-handoff reference times as `{entry:016x},{exit:016x}`.
-pub const BOOTSTRAP_TIMES_PARAM: &str = "OPENHCL_KEXEC_BOOTSTRAP_TIMES";
-/// Width of the [`BOOTSTRAP_TIMES_PARAM`] value.
-pub const BOOTSTRAP_TIMES_WIDTH: usize = 33;
+
+/// Offset of the [`KexecBootRecord`] from the start of a composite image.
+pub const BOOT_RECORD_OFFSET: u64 = 16 * PAGE_ALIGNMENT;
+/// Offset of the incoming image's measured
+/// [`ParavisorCommandLine`](crate::paravisor::ParavisorCommandLine) page.
+pub const COMMAND_LINE_OFFSET: u64 = 17 * PAGE_ALIGNMENT;
+/// Offset of the zeroed bootstrap heap.
+pub const HEAP_OFFSET: u64 = 32 * PAGE_ALIGNMENT;
+/// Size of the bootstrap heap.
+pub const HEAP_SIZE: u64 = 16 * PAGE_ALIGNMENT;
+
+/// The running instance's VTL2 layout, which the kexec boot shim keeps in
+/// place while it rebuilds the kernel command line and device tree.
+///
+/// The predecessor fills this from its boot device tree. Every range is a
+/// guest physical range in the running instance, not in the incoming IGVM.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
+pub struct KexecBootRecord {
+    /// Must be [`Self::MAGIC`].
+    pub magic: u64,
+    /// Must be [`Self::VERSION`].
+    pub version: u32,
+    /// Exact record size.
+    pub header_size: u32,
+    /// VTL2 config region, which still holds the host device tree.
+    pub parameter_region: PhysicalRange,
+    /// VTL2 reserved region, or zero.
+    pub vtl2_reserved_region: PhysicalRange,
+    /// Boot shim log buffer.
+    pub log_buffer: PhysicalRange,
+    /// Boot shim sidecar image area, or zero.
+    pub sidecar_image: PhysicalRange,
+    /// Persisted state header, topology protobuf and servicing state.
+    pub persisted_state: PhysicalRange,
+    /// Range of the running boot image containing all of the above.
+    pub used: PhysicalRange,
+    /// VTL2 memory, used if the host device tree does not describe it.
+    pub memory: PhysicalRange,
+    /// The two reserved kexec sidecar regions, or zero.
+    pub kexec_sidecar_regions: [PhysicalRange; 2],
+    /// Must be zero.
+    pub reserved: [u64; 2],
+}
+
+impl KexecBootRecord {
+    /// Identifies a kexec boot record.
+    pub const MAGIC: u64 = u64::from_le_bytes(*b"OHCLKB01");
+    /// Record layout version.
+    pub const VERSION: u32 = 1;
+
+    /// Check the header and that every range is page aligned and
+    /// nonoverlapping, with boot image ranges inside [`Self::used`] and the
+    /// sidecar regions outside it.
+    pub fn validate(&self) -> bool {
+        use crate::paravisor::PARAVISOR_CONFIG_DEVICE_TREE_PAGE_INDEX;
+        use crate::paravisor::PARAVISOR_CONFIG_DEVICE_TREE_SIZE_PAGES;
+        use crate::paravisor::PARAVISOR_MEASURED_VTL2_CONFIG_ACCEPTED_MEMORY_PAGE_INDEX;
+
+        const IMAGE_RANGES: usize = 5;
+        let required = |range: PhysicalRange| {
+            range
+                .checked_range()
+                .filter(|_| range.size.is_multiple_of(PAGE_ALIGNMENT))
+                .map(Some)
+        };
+        let optional = |range: PhysicalRange| {
+            if range.base == 0 && range.size == 0 {
+                Some(None)
+            } else {
+                required(range)
+            }
+        };
+        let config_pages = (PARAVISOR_CONFIG_DEVICE_TREE_PAGE_INDEX
+            + PARAVISOR_CONFIG_DEVICE_TREE_SIZE_PAGES)
+            .max(PARAVISOR_MEASURED_VTL2_CONFIG_ACCEPTED_MEMORY_PAGE_INDEX + 1);
+        let (Some(Some(used)), Some(_)) = (required(self.used), required(self.memory)) else {
+            return false;
+        };
+        if self.magic != Self::MAGIC
+            || self.version != Self::VERSION
+            || self.header_size as usize != size_of::<Self>()
+            || self.reserved != [0; 2]
+            || self.parameter_region.size < config_pages * PAGE_ALIGNMENT
+        {
+            return false;
+        }
+        let ranges = [
+            required(self.parameter_region),
+            required(self.log_buffer),
+            required(self.persisted_state),
+            optional(self.vtl2_reserved_region),
+            optional(self.sidecar_image),
+            optional(self.kexec_sidecar_regions[0]),
+            optional(self.kexec_sidecar_regions[1]),
+        ];
+        if ranges.iter().any(Option::is_none) {
+            return false;
+        }
+        let ranges = ranges.map(Option::flatten);
+        let overlaps = |a: &Range<u64>, b: &Range<u64>| a.start < b.end && b.start < a.end;
+        for (index, range) in ranges.iter().enumerate() {
+            let Some(range) = range else {
+                continue;
+            };
+            let placed = if index < IMAGE_RANGES {
+                range.start >= used.start && range.end <= used.end
+            } else {
+                range.start.is_multiple_of(COMPOSITE_ALIGNMENT) && !overlaps(range, &used)
+            };
+            if !placed
+                || ranges[..index]
+                    .iter()
+                    .flatten()
+                    .any(|other| overlaps(range, other))
+            {
+                return false;
+            }
+        }
+        ranges[IMAGE_RANGES].is_some() == ranges[IMAGE_RANGES + 1].is_some()
+    }
+}
 
 /// Relative component layout at the first loaded byte of a composite ELF.
 ///
@@ -289,6 +406,18 @@ pub const SIDECAR_PLAN_OFFSET: u64 = 5 * PAGE_ALIGNMENT;
 pub const PAGE_TABLE_SCRATCH_OFFSET: u64 = 8 * PAGE_ALIGNMENT;
 /// Number of page-table scratch pages.
 pub const PAGE_TABLE_SCRATCH_PAGES: u64 = 8;
+
+// The composite metadata region holds, in order: the layout, handoff, sidecar
+// parameters and output, runtime page, sidecar plan, page-table scratch, boot
+// record, command line and heap.
+const _: () = assert!(
+    SIDECAR_PLAN_OFFSET + size_of::<SidecarPlan>() as u64 <= PAGE_TABLE_SCRATCH_OFFSET
+        && PAGE_TABLE_SCRATCH_OFFSET + PAGE_TABLE_SCRATCH_PAGES * PAGE_ALIGNMENT
+            <= BOOT_RECORD_OFFSET
+        && BOOT_RECORD_OFFSET + size_of::<KexecBootRecord>() as u64 <= COMMAND_LINE_OFFSET
+        && COMMAND_LINE_OFFSET + PAGE_ALIGNMENT <= HEAP_OFFSET
+        && HEAP_OFFSET + HEAP_SIZE <= COMPOSITE_ALIGNMENT
+);
 /// Maximum number of sidecar nodes described by a [`SidecarPlan`].
 pub const MAX_SIDECAR_PLAN_CHUNKS: usize = 128;
 /// Bytes at the start of a kexec sidecar region for the sidecar image and record.
@@ -320,8 +449,7 @@ pub struct SidecarPlanChunk {
     pub arena_offset: u64,
     /// Node memory size.
     pub arena_size: u64,
-    /// Offset of the node's four-cell `reg` value in the carried-over device
-    /// tree, or zero if the device tree has no node to retarget.
+    /// Unused; zero.
     pub dt_reg_offset: u32,
     /// Must be zero.
     pub reserved: u32,
@@ -352,7 +480,8 @@ pub struct SidecarPlan {
     pub cpu_count: u32,
     /// Number of valid `chunks`.
     pub chunk_count: u32,
-    /// Width of the space-padded `boot_cpus=` value in the staged command line.
+    /// Maximum length of the `boot_cpus=` value; longer lists keep every CPU
+    /// with Linux.
     pub boot_cpus_width: u32,
     /// Must be zero.
     pub reserved: u32,
@@ -674,5 +803,54 @@ mod tests {
         assert!(!record.validate(129));
         record.kernel_cpus[63] = 1 << 63;
         assert!(!record.validate(130));
+    }
+
+    fn boot_record_fixture() -> KexecBootRecord {
+        let range = |base, size| PhysicalRange { base, size };
+        KexecBootRecord {
+            magic: KexecBootRecord::MAGIC,
+            version: KexecBootRecord::VERSION,
+            header_size: size_of::<KexecBootRecord>() as u32,
+            persisted_state: range(0x800_0000, 0x4_0000),
+            sidecar_image: range(0x900_0000, 0x2_0000),
+            parameter_region: range(0xa00_0000, 0x16_9000),
+            vtl2_reserved_region: range(0xb00_0000, 0x4000),
+            log_buffer: range(0xb10_0000, 0x1000),
+            used: range(0x800_0000, 0x400_0000),
+            memory: range(0x800_0000, 0x1000_0000),
+            kexec_sidecar_regions: [range(0x1000_0000, 0x20_0000), range(0x1020_0000, 0x20_0000)],
+            reserved: [0; 2],
+        }
+    }
+
+    #[test]
+    fn boot_record_layout_and_bounds() {
+        assert_eq!(size_of::<KexecBootRecord>(), 176);
+
+        let valid = boot_record_fixture();
+        assert!(valid.validate());
+        let mut without_optional = valid;
+        without_optional.sidecar_image = PhysicalRange { base: 0, size: 0 };
+        without_optional.vtl2_reserved_region = PhysicalRange { base: 0, size: 0 };
+        without_optional.kexec_sidecar_regions = [PhysicalRange { base: 0, size: 0 }; 2];
+        assert!(without_optional.validate());
+
+        for variant in 0..11 {
+            let mut record = valid;
+            match variant {
+                0 => record.magic = 0,
+                1 => record.version = 2,
+                2 => record.reserved[1] = 1,
+                3 => record.parameter_region.size = 104 * PAGE_ALIGNMENT,
+                4 => record.log_buffer.base = 0x7ff_0000,
+                5 => record.sidecar_image.base = record.parameter_region.base,
+                6 => record.kexec_sidecar_regions[1].size = 0,
+                7 => record.kexec_sidecar_regions[0].base = 0x1010_0000,
+                8 => record.kexec_sidecar_regions[0].base = 0x800_0000,
+                9 => record.log_buffer.size = 0x800,
+                _ => record.persisted_state.base += 1,
+            }
+            assert!(!record.validate(), "variant {variant}");
+        }
     }
 }

@@ -18,9 +18,10 @@ use thiserror::Error;
 
 const PAGE_SIZE_4K: u64 = 4096;
 
-/// The maximum number of reserved memory ranges that we might use.
-/// See [`ReservedMemoryType`] definition for details.
-pub const MAX_RESERVED_MEM_RANGES: usize = 8 + sidecar_defs::MAX_NODES;
+/// The maximum number of reserved memory ranges that we might use: the fixed
+/// ranges, a VTL2 pool range per NUMA node, a range per sidecar node, and the
+/// kexec sidecar regions. See [`ReservedMemoryType`] definition for details.
+pub const MAX_RESERVED_MEM_RANGES: usize = 8 + MAX_NUMA_NODES + sidecar_defs::MAX_NODES + 1;
 
 const MAX_MEMORY_RANGES: usize = MAX_VTL2_RAM_RANGES + MAX_RESERVED_MEM_RANGES;
 
@@ -145,6 +146,7 @@ pub struct AddressSpaceManagerBuilder<'a, I: Iterator<Item = MemoryRange>> {
     page_tables: Option<MemoryRange>,
     log_buffer: Option<MemoryRange>,
     pool_ranges: ArrayVec<MemoryRange, MAX_NUMA_NODES>,
+    sidecar_ranges: &'a [MemoryRange],
 }
 
 impl<'a, I: Iterator<Item = MemoryRange>> AddressSpaceManagerBuilder<'a, I> {
@@ -178,6 +180,7 @@ impl<'a, I: Iterator<Item = MemoryRange>> AddressSpaceManagerBuilder<'a, I> {
             page_tables: None,
             log_buffer: None,
             pool_ranges: ArrayVec::new(),
+            sidecar_ranges: &[],
         }
     }
 
@@ -213,6 +216,13 @@ impl<'a, I: Iterator<Item = MemoryRange>> AddressSpaceManagerBuilder<'a, I> {
         self
     }
 
+    /// Existing sidecar memory, reported as type
+    /// [`MemoryVtlType::VTL2_SIDECAR_NODE`].
+    pub fn with_sidecar_ranges(mut self, sidecar_ranges: &'a [MemoryRange]) -> Self {
+        self.sidecar_ranges = sidecar_ranges;
+        self
+    }
+
     /// Consume the builder and initialize the address space manager.
     pub fn init(self) -> Result<&'a mut AddressSpaceManager, Error> {
         let Self {
@@ -226,6 +236,7 @@ impl<'a, I: Iterator<Item = MemoryRange>> AddressSpaceManagerBuilder<'a, I> {
             page_tables,
             log_buffer,
             pool_ranges,
+            sidecar_ranges,
         } = self;
 
         if vtl2_ram.len() > MAX_VTL2_RAM_RANGES {
@@ -280,8 +291,10 @@ impl<'a, I: Iterator<Item = MemoryRange>> AddressSpaceManagerBuilder<'a, I> {
         reserved.sort_unstable_by_key(|(r, _)| r.start());
 
         // Maximum number of used ranges is reserved ranges, plus any allocated
-        // pool ranges (one per node maximally).
-        const MAX_USED_RANGES: usize = MAX_RESERVED_RANGES + MAX_NUMA_NODES;
+        // pool ranges (one per node maximally), plus existing sidecar node
+        // ranges and the kexec sidecar regions.
+        const MAX_USED_RANGES: usize =
+            MAX_RESERVED_RANGES + MAX_NUMA_NODES + sidecar_defs::MAX_NODES + 1;
         let mut used_ranges = off_stack!(ArrayVec<(MemoryRange, AddressUsage), MAX_USED_RANGES>, ArrayVec::new_const());
         used_ranges.clear();
 
@@ -316,6 +329,12 @@ impl<'a, I: Iterator<Item = MemoryRange>> AddressSpaceManagerBuilder<'a, I> {
                 AddressUsage::Reserved(ReservedMemoryType::Vtl2GpaPool),
             ));
             manager.vtl2_pool = true;
+        }
+        for &range in sidecar_ranges {
+            used_ranges.push((
+                range,
+                AddressUsage::Reserved(ReservedMemoryType::SidecarNode),
+            ));
         }
         used_ranges.sort_unstable_by_key(|(r, _)| r.start());
 
@@ -684,6 +703,50 @@ mod tests {
 
         let free_ranges: Vec<MemoryRange> = address_space.free_ranges(0).collect();
         assert_eq!(free_ranges, vec![MemoryRange::new(0x13000..0x1D000)]);
+    }
+
+    #[test]
+    fn test_kept_sidecar_ranges_stay_reserved() {
+        let mut address_space = AddressSpaceManager::new_const();
+        let vtl2_ram = &[MemoryEntry {
+            range: MemoryRange::new(0x0..0x20000),
+            vnode: 0,
+            mem_type: MemoryMapEntryType::MEMORY,
+        }];
+        let sidecar = [
+            MemoryRange::new(0x12000..0x14000),
+            MemoryRange::new(0x10000..0x11000),
+        ];
+
+        AddressSpaceManagerBuilder::new(
+            &mut address_space,
+            vtl2_ram,
+            MemoryRange::new(0x0..0xF000),
+            MemoryRange::new(0x0..0x2000),
+            [MemoryRange::new(0x3000..0x4000)].iter().cloned(),
+        )
+        .with_pool_ranges([MemoryRange::new(0x18000..0x1A000)].into_iter())
+        .with_sidecar_ranges(&sidecar)
+        .init()
+        .unwrap();
+
+        let reserved = address_space
+            .reserved_vtl2_ranges()
+            .filter(|(_, typ)| *typ == ReservedMemoryType::SidecarNode)
+            .map(|(range, _)| range)
+            .collect::<Vec<_>>();
+        assert_eq!(reserved, [sidecar[1], sidecar[0]]);
+
+        // New allocations must not reuse kept sidecar memory.
+        let range = address_space
+            .allocate(
+                None,
+                0x1000,
+                AllocationType::SidecarNode,
+                AllocationPolicy::LowMemory,
+            )
+            .unwrap();
+        assert_eq!(range.range, MemoryRange::new(0xF000..0x10000));
     }
 
     #[test]

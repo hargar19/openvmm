@@ -112,6 +112,9 @@ pub struct ShimParams {
     pub heap: MemoryRange,
     /// Memory region for persisted state.
     pub persisted_state: MemoryRange,
+    /// Whether this is a guest-driven kexec boot, which keeps the
+    /// predecessor's VTL2 layout in place.
+    pub kexec_boot: bool,
 }
 
 impl ShimParams {
@@ -195,6 +198,7 @@ impl ShimParams {
             log_buffer,
             heap,
             persisted_state,
+            kexec_boot: false,
         }
     }
 

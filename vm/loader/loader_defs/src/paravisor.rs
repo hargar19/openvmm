@@ -536,6 +536,26 @@ impl KexecPayloadDescriptorV3 {
     pub const VERSION: u32 = 3;
 }
 
+/// Kexec components plus the measured pages the kexec boot shim needs to
+/// rebuild the kernel command line and device tree as a host-driven restart
+/// would.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct KexecPayloadDescriptorV4 {
+    /// V3 prefix with its common version set to [`Self::VERSION`].
+    pub common: KexecPayloadDescriptorV3,
+    /// Pre-relocation GPA of the measured [`ParavisorCommandLine`] page.
+    pub command_line_base: u64,
+    /// Pre-relocation GPA of the boot shim parameters page
+    /// ([`crate::shim::ShimParamsRaw`]).
+    pub shim_params_base: u64,
+}
+
+impl KexecPayloadDescriptorV4 {
+    /// Descriptor version carrying the boot shim's command line and parameters.
+    pub const VERSION: u32 = 4;
+}
+
 /// Returns the eight-byte-aligned offset after the product policy, provided the
 /// entire V1 descriptor fits in the measured VTL2 config region.
 pub fn kexec_payload_descriptor_offset(product_policy_size: u32) -> Option<usize> {
@@ -554,6 +574,7 @@ pub fn kexec_payload_descriptor_offset_for_version(
         KexecPayloadDescriptor::VERSION => size_of::<KexecPayloadDescriptor>(),
         KexecPayloadDescriptorV2::VERSION => size_of::<KexecPayloadDescriptorV2>(),
         KexecPayloadDescriptorV3::VERSION => size_of::<KexecPayloadDescriptorV3>(),
+        KexecPayloadDescriptorV4::VERSION => size_of::<KexecPayloadDescriptorV4>(),
         _ => return None,
     };
     let policy_end =
@@ -731,7 +752,7 @@ mod tests {
             Some(4048)
         );
         assert_eq!(kexec_payload_descriptor_offset_for_version(0, 0), None);
-        assert_eq!(kexec_payload_descriptor_offset_for_version(0, 4), None);
+        assert_eq!(kexec_payload_descriptor_offset_for_version(0, 5), None);
     }
 
     #[test]
@@ -751,5 +772,23 @@ mod tests {
             Some(4016)
         );
         assert_eq!(kexec_payload_descriptor_offset_for_version(3993, 3), None);
+    }
+
+    #[test]
+    fn kexec_payload_descriptor_v4_layout() {
+        assert_eq!(size_of::<KexecPayloadDescriptorV4>(), 96);
+        assert_eq!(
+            core::mem::offset_of!(KexecPayloadDescriptorV4, command_line_base),
+            80
+        );
+        assert_eq!(
+            core::mem::offset_of!(KexecPayloadDescriptorV4, shim_params_base),
+            88
+        );
+        assert_eq!(
+            kexec_payload_descriptor_offset_for_version(3976, 4),
+            Some(4000)
+        );
+        assert_eq!(kexec_payload_descriptor_offset_for_version(3977, 4), None);
     }
 }

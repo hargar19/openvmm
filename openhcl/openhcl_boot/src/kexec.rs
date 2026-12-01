@@ -1,25 +1,31 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Dedicated x64 kexec bootstrap. This does not replay host boot setup.
+//! Dedicated x64 kexec bootstrap.
+//!
+//! The bootstrap is the incoming image's boot shim. It runs the same steps as
+//! a host-driven restart to rebuild the kernel command line and device tree,
+//! from the host device tree and persisted state the predecessor leaves in
+//! place, and with the incoming image's static command line.
 
+use crate::host_params::shim_params::IsolationType;
+use crate::host_params::shim_params::ShimParams;
 use arrayvec::ArrayString;
 use core::fmt::Write;
+use core::ops::Range;
 use loader_defs::kexec::BootHandoff;
+use loader_defs::kexec::KexecBootRecord;
 use loader_defs::kexec::MAX_SIDECAR_PLAN_CHUNKS;
-use loader_defs::kexec::SIDECAR_PLAN_FLAG_LOGGING;
+use loader_defs::kexec::PhysicalRange;
 use loader_defs::kexec::SidecarPlan;
-use loader_defs::kexec::SidecarPlanChunk;
 use loader_defs::kexec::SidecarRecord;
+use memory_range::MemoryRange;
 use sidecar_defs::NUM_CPUS_SUPPORTED_FOR_PER_CPU_STATE;
 use sidecar_defs::SidecarNodeParams;
 use sidecar_defs::SidecarParams;
 
-const BOOT_CPUS: &[u8] = b"boot_cpus";
 const MAX_BOOT_CPUS_WIDTH: usize = 1024;
-const FDT_MAGIC: u32 = 0xd00dfeed;
-const FDT_PROP: u32 = 3;
-const REG_CELLS: usize = 4;
+const LARGE_PAGE: u64 = 2 * 1024 * 1024;
 
 /// Assign fresh sidecar nodes from the staged plan and the post-save record.
 ///
@@ -32,7 +38,6 @@ fn assign_sidecar(
 ) -> [bool; MAX_SIDECAR_PLAN_CHUNKS] {
     let mut started = [false; MAX_SIDECAR_PLAN_CHUNKS];
     params.node_count = 0;
-    params.enable_logging = plan.flags & SIDECAR_PLAN_FLAG_LOGGING != 0;
     params.initial_state.per_cpu_state_specified = false;
     params.initial_state.sidecar_starts_cpu.fill(true);
     let Some(record) = record.filter(|record| record.validate(plan.cpu_count)) else {
@@ -51,8 +56,7 @@ fn assign_sidecar(
         }
     }
     for (started, chunk) in started.iter_mut().zip(plan.chunks()) {
-        let fits = chunk.dt_reg_offset != 0
-            && chunk.vp_count <= 32
+        let fits = chunk.vp_count <= 32
             && sidecar_defs::required_memory(chunk.vp_count) as u64 <= chunk.arena_size;
         let has_sidecar_cpu =
             (1..chunk.vp_count).any(|index| !record.kernel_cpu(chunk.base_vp + index));
@@ -113,70 +117,58 @@ fn boot_cpus(
     (list.len() <= plan.boot_cpus_width as usize).then_some(list)
 }
 
-/// Overwrite the space-padded `key=` value staged by the predecessor.
-fn patch_padded(cmdline: &mut [u8], key: &[u8], value: &str, width: usize) -> bool {
-    let len = cmdline
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(cmdline.len());
-    let cmdline = &mut cmdline[..len];
-    let Some(start) = (0..len).find(|&index| {
-        cmdline[index..].starts_with(key)
-            && cmdline.get(index + key.len()) == Some(&b'=')
-            && (index == 0 || cmdline[index - 1] == b' ')
-    }) else {
-        return false;
-    };
-    let start = start + key.len() + 1;
-    let Some(field) = start
-        .checked_add(width)
-        .filter(|&end| end <= len && (end == len || cmdline[end] == b' '))
-        .map(|end| &mut cmdline[start..end])
-    else {
-        return false;
-    };
-    let current = field.iter().position(|&b| b == b' ').unwrap_or(width);
-    if value.len() > width || field[current..].iter().any(|&b| b != b' ') {
-        return false;
+/// Boot shim parameters for the predecessor's VTL2 layout, with the incoming
+/// image's static command line at `cmdline_base`.
+fn kexec_shim_params(
+    record: &KexecBootRecord,
+    kernel_entry: u64,
+    cmdline_base: u64,
+    heap: MemoryRange,
+    initrd: Range<u64>,
+) -> ShimParams {
+    let range = |range: PhysicalRange| MemoryRange::new(range.base..range.base + range.size);
+    ShimParams {
+        kernel_entry_address: kernel_entry,
+        cmdline_base,
+        initrd_base: initrd.start,
+        initrd_size: initrd.end - initrd.start,
+        // The predecessor checked the initrd against the incoming image's CRC
+        // before it stopped the VM.
+        initrd_crc: 0,
+        memory_start_address: record.memory.base,
+        memory_size: record.memory.size,
+        parameter_region_start: record.parameter_region.base,
+        parameter_region_size: record.parameter_region.size,
+        vtl2_reserved_region_start: record.vtl2_reserved_region.base,
+        vtl2_reserved_region_size: record.vtl2_reserved_region.size,
+        isolation_type: IsolationType::None,
+        sidecar_entry_address: 0,
+        sidecar_base: record.sidecar_image.base,
+        sidecar_size: record.sidecar_image.size,
+        used: range(record.used),
+        bounce_buffer: None,
+        log_buffer: range(record.log_buffer),
+        heap,
+        persisted_state: range(record.persisted_state),
+        kexec_boot: true,
     }
-    field.fill(b' ');
-    field[..value.len()].copy_from_slice(value.as_bytes());
-    true
 }
 
-/// Returns the byte range of a four-cell `reg` value in a flattened device tree.
-fn fdt_reg_value(fdt: &[u8], offset: u32) -> Option<core::ops::Range<usize>> {
-    let be = |at: usize| Some(u32::from_be_bytes(fdt.get(at..at + 4)?.try_into().ok()?));
-    if be(0)? != FDT_MAGIC {
-        return None;
-    }
-    let total = (be(4)? as usize).min(fdt.len());
-    let struct_start = be(8)? as usize;
-    let struct_end = struct_start.checked_add(be(36)? as usize)?.min(total);
-    let value = offset as usize;
-    let end = value.checked_add(REG_CELLS * 8)?;
-    if value < struct_start + 12 || end > struct_end || !value.is_multiple_of(4) {
-        return None;
-    }
-    (be(value - 12)? == FDT_PROP && be(value - 8)? as usize == REG_CELLS * 8).then_some(value..end)
+/// Base VP, VP count, region offset and size of every planned node.
+fn layout_chunks(plan: &SidecarPlan) -> impl Iterator<Item = [u64; 4]> + '_ {
+    plan.chunks().iter().map(|chunk| {
+        [
+            chunk.base_vp.into(),
+            chunk.vp_count.into(),
+            chunk.arena_offset,
+            chunk.arena_size,
+        ]
+    })
 }
 
-/// Device tree `reg` cells for a node whose control page is at `arena`.
-fn chunk_reg(plan: &SidecarPlan, chunk: &SidecarPlanChunk) -> [u64; REG_CELLS] {
-    let control = plan.region_base + chunk.arena_offset;
-    let page = sidecar_defs::PAGE_SIZE as u64;
-    [
-        control,
-        page,
-        control + page,
-        chunk.vp_count as u64 * sidecar_defs::PER_VP_SHMEM_PAGES as u64 * page,
-    ]
-}
-
-fn write_reg(fdt: &mut [u8], value: core::ops::Range<usize>, cells: [u64; REG_CELLS]) {
-    for (bytes, cell) in fdt[value].chunks_exact_mut(8).zip(cells) {
-        bytes.copy_from_slice(&cell.to_be_bytes());
-    }
+/// Returns the 2 MiB aligned span covering `range`.
+fn large_page_span(range: PhysicalRange) -> Range<u64> {
+    range.base & !(LARGE_PAGE - 1)..(range.base + range.size).next_multiple_of(LARGE_PAGE)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -259,20 +251,43 @@ fn fail(tag: [u8; 8], message: &str) -> ! {
 
 /// Enter a composite image using the ordinary Linux ELF boot argument.
 ///
+/// Runs the boot shim's host-driven restart steps in the predecessor's VTL2
+/// layout, then enters Linux with kexec's boot parameters, whose memory map,
+/// command line and device tree are replaced.
+///
 /// # Safety
 /// The composite image and Linux boot parameters must be valid writable identity
 /// mappings. The first image region contains a validated layout and zeroed scratch.
+/// The predecessor's VPs and DMA must no longer access memory outside the ranges
+/// its boot record and persisted state keep reserved.
 #[cfg(minimal_rt)]
 pub unsafe fn start_composite(boot_params: u64) -> ! {
+    use crate::BootPartition;
+    use crate::BuildKernelCommandLineParams;
+    use crate::StepTimes;
+    use crate::hypercall::hvcall;
+    use crate::memory::AddressSpaceManager;
+    use crate::single_threaded::OffStackRef;
+    use crate::single_threaded::off_stack;
+    use arrayvec::ArrayVec;
+    use loader_defs::kexec::BOOT_RECORD_OFFSET;
+    use loader_defs::kexec::COMMAND_LINE_OFFSET;
     use loader_defs::kexec::COMPOSITE_ALIGNMENT;
     use loader_defs::kexec::CompositeHeader;
+    use loader_defs::kexec::HEAP_OFFSET;
+    use loader_defs::kexec::HEAP_SIZE;
+    use loader_defs::kexec::PAGE_ALIGNMENT;
+    use loader_defs::linux::boot_params as BootParams;
 
     let entry_time = minimal_rt::reftime::reference_time();
+    minimal_rt::enlightened_panic::enable_enlightened_panic();
     unsafe extern "C" {
         static __ehdr_start: u8;
+        static _end: u8;
     }
-    let Some(base) = (core::ptr::addr_of!(__ehdr_start) as u64).checked_sub(COMPOSITE_ALIGNMENT)
-    else {
+    let image_base = core::ptr::addr_of!(__ehdr_start) as u64;
+    let image_end = core::ptr::addr_of!(_end) as u64;
+    let Some(base) = image_base.checked_sub(COMPOSITE_ALIGNMENT) else {
         fail(*b"KXBASE01", "kexec bootstrap: composite base underflow");
     };
     if base == 0 || !base.is_multiple_of(COMPOSITE_ALIGNMENT) {
@@ -289,137 +304,197 @@ pub unsafe fn start_composite(boot_params: u64) -> ! {
             "kexec bootstrap: invalid composite layout or boot-parameter range",
         );
     };
-    let handoff_address = base + 4096;
-    // SAFETY: the plan page lies in the zero-initialized metadata region.
-    let plan =
-        unsafe { &*((base + loader_defs::kexec::SIDECAR_PLAN_OFFSET) as *const SidecarPlan) };
-    let prepared = (plan.magic != 0).then(|| {
-        // SAFETY: the plan was staged with this composite and is validated
-        // before any of its addresses are used.
-        unsafe { prepare_sidecar(base, layout.image_size, &mut handoff, plan) }
-    });
-    let boot_params = handoff.boot_params;
-    // SAFETY: the checked layout dedicates this disjoint page to the handoff.
-    unsafe { (handoff_address as *mut BootHandoff).write(handoff) };
-    let finish = move |output: &sidecar_defs::SidecarOutput| {
-        if let Some(prepared) = prepared {
-            prepared.retarget_device_tree(plan, output);
-        }
-        // SAFETY: kexec maps the boot parameters validated by `relocate`.
-        unsafe { report_times(boot_params, entry_time) };
+    if image_base != handoff.bootstrap.base
+        || image_end > handoff.bootstrap.base + handoff.bootstrap.size
+    {
+        fail(
+            *b"KXIMAGE0",
+            "kexec bootstrap: loaded image bounds do not match handoff",
+        );
+    }
+    let boot_params_ptr = handoff.boot_params as *mut BootParams;
+    // SAFETY: kexec maps the boot parameters validated by `relocate`.
+    let (type_of_loader, initrd) = unsafe {
+        let hdr = &(*boot_params_ptr).hdr;
+        let start =
+            hdr.ramdisk_image.get() as u64 | ((*boot_params_ptr).ext_ramdisk_image as u64) << 32;
+        let size =
+            hdr.ramdisk_size.get() as u64 | ((*boot_params_ptr).ext_ramdisk_size as u64) << 32;
+        (hdr.type_of_loader, start..start + size)
     };
-    // SAFETY: all handoff addresses were constructed from the loaded composite
-    // or the plan's reserved region.
-    unsafe { start(handoff_address, finish) }
-}
-
-/// Fill the staged timing placeholder with the entry and Linux handoff times.
-/// A predecessor that staged no placeholder gets no times.
-///
-/// # Safety
-/// The boot parameters and command line must be identity mapped.
-#[cfg(minimal_rt)]
-unsafe fn report_times(boot_params: u64, entry_time: u64) {
-    use loader_defs::kexec::BOOTSTRAP_TIMES_PARAM;
-    use loader_defs::kexec::BOOTSTRAP_TIMES_WIDTH;
-
-    let exit_time = minimal_rt::reftime::reference_time();
-    let mut value = ArrayString::<BOOTSTRAP_TIMES_WIDTH>::new();
-    if write!(value, "{entry_time:016x},{exit_time:016x}").is_err() {
-        return;
+    if type_of_loader >> 4 != 0x0d {
+        fail(
+            *b"KXLOADER",
+            "kexec bootstrap: Linux boot parameters lack the kexec loader marker",
+        );
     }
-    // SAFETY: guaranteed by the caller.
-    let boot_params = unsafe { &*(boot_params as *const loader_defs::linux::boot_params) };
-    // SAFETY: guaranteed by the caller.
-    let cmdline = unsafe { cmdline(boot_params) };
-    patch_padded(
-        cmdline,
-        BOOTSTRAP_TIMES_PARAM.as_bytes(),
-        &value,
-        BOOTSTRAP_TIMES_WIDTH,
+
+    // SAFETY: the record page lies in the composite metadata region.
+    let record = unsafe { ((base + BOOT_RECORD_OFFSET) as *const KexecBootRecord).read() };
+    let composite = base..base + layout.image_size;
+    let params_page = handoff.boot_params..handoff.boot_params + PAGE_ALIGNMENT;
+    let reserved = [
+        record.parameter_region,
+        record.log_buffer,
+        record.persisted_state,
+        record.vtl2_reserved_region,
+        record.sidecar_image,
+    ];
+    if !record.validate()
+        || reserved.iter().any(|range| {
+            let range = range.base..range.base + range.size;
+            [&composite, &params_page]
+                .iter()
+                .any(|other| range.start < other.end && other.start < range.end)
+        })
+    {
+        fail(*b"KXBOOT00", "kexec bootstrap: invalid boot record");
+    }
+
+    // Kexec only identity maps RAM and the loaded segments, not the reserved
+    // regions the boot shim reads and writes.
+    let mut scratch = PageTableScratch {
+        next: base + loader_defs::kexec::PAGE_TABLE_SCRATCH_OFFSET,
+        end: base
+            + loader_defs::kexec::PAGE_TABLE_SCRATCH_OFFSET
+            + loader_defs::kexec::PAGE_TABLE_SCRATCH_PAGES * PAGE_ALIGNMENT,
+    };
+    for range in [
+        record.parameter_region,
+        record.log_buffer,
+        record.persisted_state,
+    ] {
+        // SAFETY: the predecessor reserved these regions for the boot shim,
+        // and identity mapping them does not change any existing translation.
+        if !unsafe { identity_map(large_page_span(range), &mut scratch) } {
+            fail(
+                *b"KXMAP001",
+                "kexec bootstrap: cannot map boot shim regions",
+            );
+        }
+    }
+
+    let p = kexec_shim_params(
+        &record,
+        handoff.kernel_entry,
+        base + COMMAND_LINE_OFFSET,
+        MemoryRange::new(base + HEAP_OFFSET..base + HEAP_OFFSET + HEAP_SIZE),
+        initrd.clone(),
     );
-}
 
-/// Device-tree updates that must follow sidecar initialization.
-#[cfg(minimal_rt)]
-struct PreparedSidecar {
-    fdt: &'static mut [u8],
-    started: [bool; MAX_SIDECAR_PLAN_CHUNKS],
-}
+    crate::init_logging(&p);
+    log::info!("openhcl_boot: kexec bootstrap");
 
-#[cfg(minimal_rt)]
-impl PreparedSidecar {
-    /// Point every sidecar node at the region the successor owns. Nodes
-    /// sidecar did not start have zeroed control pages that Linux skips.
-    fn retarget_device_tree(self, plan: &SidecarPlan, output: &sidecar_defs::SidecarOutput) {
-        let fdt = self.fdt;
-        let mut node = 0;
-        for (chunk, &started) in plan.chunks().iter().zip(&self.started) {
-            let Some(value) = fdt_reg_value(fdt, chunk.dt_reg_offset) else {
-                continue;
-            };
-            let cells = if started {
-                let out = &output.nodes[node];
-                node += 1;
-                [
-                    out.control_page,
-                    sidecar_defs::PAGE_SIZE as u64,
-                    out.shmem_pages_base,
-                    out.shmem_pages_size,
-                ]
-            } else {
-                chunk_reg(plan, chunk)
-            };
-            write_reg(fdt, value, cells);
+    // Reset the hypercall interface the predecessor's kernel left behind.
+    crate::arch::hypercall::uninitialize();
+    hvcall().initialize();
+
+    // INSTRUMENTATION: time each shim step between the boot_times endpoints.
+    let mut step_times = StepTimes::new();
+    step_times.push(("start", Some(entry_time)));
+
+    let address_space = crate::boot_address_space();
+    let BootPartition {
+        partition_info,
+        can_trust_host,
+        is_confidential_debug,
+    } = crate::read_partition(&p, address_space, &mut step_times);
+
+    // SAFETY: the plan and composite were staged together, and the plan's
+    // region is reserved for this boot.
+    let plan =
+        unsafe { kexec_sidecar_plan(base, layout.image_size, &handoff, &record, &mut scratch) };
+    // Describe every planned node to the next kexec, even if this boot starts
+    // none of them, so later restarts can use them again.
+    let kexec_sidecar = plan.map(|plan| {
+        let chunks = OffStackRef::leak(off_stack!(
+            ArrayVec<[u64; 4], MAX_SIDECAR_PLAN_CHUNKS>,
+            ArrayVec::new_const()
+        ));
+        chunks.clear();
+        chunks.extend(layout_chunks(plan));
+        crate::sidecar::KexecSidecarRegions {
+            regions: record
+                .kexec_sidecar_regions
+                .map(|r| MemoryRange::new(r.base..r.base + r.size)),
+            image_size: plan.image_size,
+            cpu_count: plan.cpu_count,
+            chunks,
         }
+    });
+    // SAFETY: as above.
+    let sidecar = plan
+        .and_then(|plan| unsafe { start_kexec_sidecar(plan, base, &mut handoff, partition_info) });
+    step_times.push(("sidecar", Some(minimal_rt::reftime::reference_time())));
+
+    // Rebind address_space as no longer mutable.
+    let address_space: &AddressSpaceManager = address_space;
+
+    let cmdline = crate::kernel_cmdline();
+    crate::build_kernel_command_line(BuildKernelCommandLineParams {
+        params: &p,
+        cmdline,
+        partition_info,
+        can_trust_host,
+        is_confidential_debug,
+        sidecar: sidecar.as_ref(),
+        vtl2_pool_supported: address_space.has_vtl2_pool(),
+    })
+    .unwrap();
+    step_times.push(("cmdline", Some(minimal_rt::reftime::reference_time())));
+
+    // Keep kexec's boot parameters, including its initrd, KHO and RNG seed
+    // setup data, but replace the memory map, command line and device tree.
+    let fdt = crate::kernel_fdt();
+    let e820_ext = crate::x86_boot::e820_ext();
+    {
+        // SAFETY: the boot parameters are mapped, validated by `relocate`, and
+        // not otherwise referenced while they are updated.
+        let boot_params = unsafe { &mut *boot_params_ptr };
+        let used_ext = crate::x86_boot::build_e820_map(boot_params, e820_ext, address_space)
+            .expect("building e820 map must succeed");
+        let mut head = boot_params.hdr.setup_data.get();
+        if used_ext {
+            e820_ext.header.ty = loader_defs::linux::SETUP_E820_EXT;
+            e820_ext.header.next = head;
+            head = core::ptr::from_ref(&e820_ext.header) as u64;
+        }
+        fdt.header.next = head;
+        boot_params.hdr.setup_data = (core::ptr::from_ref(&fdt.header) as u64).into();
+        let cmd_line_addr = cmdline.as_ptr() as u64;
+        boot_params.hdr.cmd_line_ptr = (cmd_line_addr as u32).into();
+        boot_params.ext_cmd_line_ptr = (cmd_line_addr >> 32) as u32;
     }
-}
 
-/// Locate the device tree that kexec carried in the setup_data chain.
-///
-/// # Safety
-/// Every setup_data entry must be identity mapped, as kexec's boot-parameter
-/// segment is.
-#[cfg(minimal_rt)]
-unsafe fn find_fdt(boot_params: &loader_defs::linux::boot_params) -> Option<&'static mut [u8]> {
-    let mut address = boot_params.hdr.setup_data.get();
-    for _ in 0..64 {
-        if address == 0 {
-            return None;
-        }
-        // SAFETY: guaranteed by the caller.
-        let header = unsafe { (address as *const loader_defs::linux::setup_data).read_unaligned() };
-        let data = address + size_of::<loader_defs::linux::setup_data>() as u64;
-        if header.ty == loader_defs::linux::SETUP_DTB {
-            // SAFETY: the kexec loader sized this entry for the whole blob.
-            return Some(unsafe {
-                core::slice::from_raw_parts_mut(data as *mut u8, header.len as usize)
-            });
-        }
-        address = header.next;
-    }
-    None
-}
+    // Compute the ending boot time. This has to be before writing to device
+    // tree, so this is as late as we can do it.
+    let boot_times = crate::dt::BootTimes {
+        start: entry_time,
+        end: minimal_rt::reftime::reference_time(),
+    };
+    step_times.push(("boot_params", Some(boot_times.end)));
+    crate::log_step_times(&step_times, p.initrd_size);
 
-/// Returns the NUL-terminated Linux command line as a mutable byte slice.
-///
-/// # Safety
-/// The command line must be identity mapped, as kexec's boot-parameter segment is.
-#[cfg(minimal_rt)]
-unsafe fn cmdline(boot_params: &loader_defs::linux::boot_params) -> &'static mut [u8] {
-    let address =
-        boot_params.hdr.cmd_line_ptr.get() as u64 | (boot_params.ext_cmd_line_ptr as u64) << 32;
-    let start = address as *mut u8;
-    // SAFETY: guaranteed by the caller; scanning stops at the terminator.
-    let len = (0..MAX_CMDLINE)
-        .find(|&index| unsafe { start.add(index).read() } == 0)
-        .unwrap_or(0);
-    // SAFETY: the `len` bytes before the terminator are mapped command line.
-    unsafe { core::slice::from_raw_parts_mut(start, len) }
-}
+    crate::write_kernel_dt(
+        &mut fdt.data,
+        &p,
+        partition_info,
+        address_space,
+        initrd,
+        cmdline,
+        sidecar.as_ref(),
+        kexec_sidecar.as_ref(),
+        Some(boot_times),
+    );
 
-#[cfg(minimal_rt)]
-const MAX_CMDLINE: usize = 4096;
+    crate::exit_boot_shim(&p);
+
+    // SAFETY: the verified Linux entry uses the existing x64 boot-shim ABI.
+    let kernel_entry: extern "C" fn(u64, &BootParams) -> ! =
+        unsafe { core::mem::transmute(handoff.kernel_entry) };
+    // SAFETY: the boot parameters are mapped and no longer mutated.
+    kernel_entry(0, unsafe { &*boot_params_ptr })
+}
 
 /// Allocates zeroed page-table pages from the composite metadata region.
 #[cfg(minimal_rt)]
@@ -450,12 +525,11 @@ impl PageTableScratch {
 /// `range` must be 2 MiB aligned and owned by this boot. The active page tables
 /// must be identity mapped, as kexec's are.
 #[cfg(minimal_rt)]
-unsafe fn identity_map(range: core::ops::Range<u64>, scratch: &mut PageTableScratch) -> bool {
+unsafe fn identity_map(range: Range<u64>, scratch: &mut PageTableScratch) -> bool {
     const PRESENT: u64 = 1;
     const WRITABLE: u64 = 1 << 1;
     const LARGE: u64 = 1 << 7;
     const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
-    const LARGE_PAGE: u64 = 2 * 1024 * 1024;
     let (cr3, cr4): (u64, u64);
     // SAFETY: reading control registers has no side effects.
     unsafe {
@@ -502,210 +576,183 @@ unsafe fn identity_map(range: core::ops::Range<u64>, scratch: &mut PageTableScra
     true
 }
 
-/// Validate the plan, assign CPUs from the post-save record, and stage the
-/// incoming sidecar in the plan's reserved region.
+/// Validate and map the staged sidecar plan, which targets the reserved kexec
+/// region the running sidecar does not use.
+///
+/// Returns `None` if the predecessor reserved no kexec sidecar regions.
 ///
 /// # Safety
 /// `base` must be the loaded composite with `image_size` bytes, and `handoff`
 /// must describe it. The plan region must be reserved for this boot.
 #[cfg(minimal_rt)]
-unsafe fn prepare_sidecar(
+unsafe fn kexec_sidecar_plan(
     base: u64,
     image_size: u64,
-    handoff: &mut BootHandoff,
-    plan: &SidecarPlan,
-) -> PreparedSidecar {
+    handoff: &BootHandoff,
+    record: &KexecBootRecord,
+    scratch: &mut PageTableScratch,
+) -> Option<&'static SidecarPlan> {
+    use loader_defs::kexec::PAGE_ALIGNMENT;
+    use loader_defs::kexec::SIDECAR_PLAN_OFFSET;
+
+    // SAFETY: the plan page lies in the zero-initialized metadata region.
+    let plan = unsafe { &*((base + SIDECAR_PLAN_OFFSET) as *const SidecarPlan) };
+    if plan.magic == 0 {
+        log::info!("sidecar: no reserved kexec region");
+        return None;
+    }
     let region = plan.region_base..plan.region_base + plan.region_size;
     let overlaps = |start: u64, len: u64| start < region.end && region.start < start + len;
-    if !plan.validate() || overlaps(base, image_size) || overlaps(handoff.boot_params, 4096) {
+    let planned_region = record
+        .kexec_sidecar_regions
+        .iter()
+        .any(|r| r.base == plan.region_base && r.size == plan.region_size);
+    if !plan.validate()
+        || !planned_region
+        || overlaps(base, image_size)
+        || overlaps(handoff.boot_params, PAGE_ALIGNMENT)
+    {
         fail(*b"KXPLAN00", "kexec bootstrap: invalid sidecar plan");
     }
-    let mut scratch = PageTableScratch {
-        next: base + loader_defs::kexec::PAGE_TABLE_SCRATCH_OFFSET,
-        end: base
-            + loader_defs::kexec::PAGE_TABLE_SCRATCH_OFFSET
-            + loader_defs::kexec::PAGE_TABLE_SCRATCH_PAGES * 4096,
-    };
     // SAFETY: the plan region is 2 MiB aligned, reserved, and not in use.
-    if !unsafe { identity_map(region.clone(), &mut scratch) } {
+    if !unsafe { identity_map(region, scratch) } {
         fail(*b"KXMAP000", "kexec bootstrap: cannot map sidecar region");
     }
+    Some(plan)
+}
+
+/// Start the incoming sidecar in the plan's region, on the CPUs the
+/// predecessor's record leaves to it.
+///
+/// Returns `None`, leaving every CPU to Linux, if sidecar is disabled or nothing
+/// can start.
+///
+/// # Safety
+/// `plan` must come from [`kexec_sidecar_plan`] for the composite at `base`,
+/// which `handoff` describes.
+#[cfg(minimal_rt)]
+unsafe fn start_kexec_sidecar(
+    plan: &SidecarPlan,
+    base: u64,
+    handoff: &mut BootHandoff,
+    partition_info: &crate::host_params::PartitionInfo,
+) -> Option<crate::sidecar::SidecarConfig<'static>> {
+    use crate::cmdline::SidecarOptions;
+    use crate::sidecar::SidecarConfig;
+    use crate::single_threaded::OffStackRef;
+    use crate::single_threaded::off_stack;
+    use loader_defs::kexec::PAGE_ALIGNMENT;
+    use sidecar_defs::SidecarOutput;
+
     let record_address = plan.region_base + plan.record_offset;
-    // SAFETY: the record page is inside the now-mapped plan region.
-    let record = unsafe { (record_address as *const SidecarRecord).read() };
+    // SAFETY: the record page is inside the mapped plan region.
+    let cpu_record = unsafe { (record_address as *const SidecarRecord).read() };
     // SAFETY: as above; a stale record must not be reused by a later boot.
     unsafe { (record_address as *mut u64).write_volatile(0) };
 
-    // SAFETY: boot parameters are mapped by kexec and validated by `relocate`.
-    let boot_params = unsafe { &*(handoff.boot_params as *const loader_defs::linux::boot_params) };
-    // SAFETY: kexec places setup_data in its mapped boot-parameter segment.
-    let Some(fdt) = (unsafe { find_fdt(boot_params) }) else {
-        fail(
-            *b"KXDTB000",
-            "kexec bootstrap: carried device tree not found",
-        );
+    let enable_logging = match partition_info.boot_options.sidecar {
+        SidecarOptions::Enabled { enable_logging, .. } => enable_logging,
+        SidecarOptions::DisabledCommandLine => {
+            log::info!("sidecar: disabled via command line");
+            return None;
+        }
+        SidecarOptions::DisabledServicing => {
+            log::info!("sidecar: disabled because this is a servicing restore");
+            return None;
+        }
     };
-    if plan
-        .chunks()
-        .iter()
-        .any(|chunk| fdt_reg_value(fdt, chunk.dt_reg_offset).is_none())
-    {
-        fail(
-            *b"KXDTB001",
-            "kexec bootstrap: sidecar device tree node moved",
-        );
+    if handoff.sidecar.size > plan.record_offset {
+        log::warn!("sidecar: image does not fit the kexec region");
+        return None;
     }
 
     // SAFETY: the parameter page is zeroed, page aligned bootstrap metadata.
     let params = unsafe { &mut *(handoff.sidecar_params as *mut SidecarParams) };
-    let mut started = assign_sidecar(plan, Some(&record), params);
-    if handoff.sidecar.size > plan.record_offset {
-        params.node_count = 0;
-        started = [false; MAX_SIDECAR_PLAN_CHUNKS];
+    assign_sidecar(plan, Some(&cpu_record), params);
+    params.enable_logging = enable_logging;
+    let node_count = params.node_count as usize;
+    if node_count == 0 {
+        log::info!("sidecar: no nodes have sidecar-started APs; disabling sidecar");
+        return None;
     }
-    let fallback = || {
-        let mut all = ArrayString::<MAX_BOOT_CPUS_WIDTH>::new();
-        let _ = write!(all, "0-{}", plan.cpu_count - 1);
-        all
+    let Some(list) = boot_cpus(plan, params) else {
+        log::warn!("sidecar: boot_cpus list is too long; disabling sidecar");
+        return None;
     };
-    let list = boot_cpus(plan, params).unwrap_or_else(|| {
-        params.node_count = 0;
-        started = [false; MAX_SIDECAR_PLAN_CHUNKS];
-        fallback()
-    });
-    // SAFETY: the command line is in kexec's mapped boot-parameter segment.
-    let cmdline = unsafe { cmdline(boot_params) };
-    if !patch_padded(cmdline, BOOT_CPUS, &list, plan.boot_cpus_width as usize) {
-        // The staged all-CPU placeholder remains; sidecar must not run.
-        params.node_count = 0;
-        started = [false; MAX_SIDECAR_PLAN_CHUNKS];
-    }
+    let boot_cpus_list = OffStackRef::leak(off_stack!(
+        ArrayString<MAX_BOOT_CPUS_WIDTH>,
+        ArrayString::new_const()
+    ));
+    *boot_cpus_list = list;
 
-    for (chunk, _) in plan
-        .chunks()
-        .iter()
-        .zip(started)
-        .filter(|(_, started)| !started)
-    {
-        // SAFETY: the control page is inside the mapped plan region.
-        unsafe {
-            core::ptr::write_bytes(
-                (plan.region_base + chunk.arena_offset) as *mut u8,
-                0,
-                sidecar_defs::PAGE_SIZE,
-            )
-        };
-    }
-
-    if params.node_count != 0 {
-        // SAFETY: the incoming image fits before the record page, and the
-        // region does not overlap the composite.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                handoff.sidecar.base as *const u8,
-                plan.region_base as *mut u8,
-                handoff.sidecar.size as usize,
-            )
-        };
-        handoff.sidecar_entry = plan.region_base + (handoff.sidecar_entry - handoff.sidecar.base);
-        handoff.sidecar.base = plan.region_base;
-        handoff.runtime = loader_defs::kexec::PhysicalRange {
-            base: plan.region_base + plan.image_size,
-            size: plan.region_size - plan.image_size,
-        };
-        handoff.flags = 0;
-    }
-    PreparedSidecar { fdt, started }
-}
-
-/// Enter after the shared assembly entry has initialized BSS, relocations and stack.
-///
-/// `finish` runs after sidecar initialization, or immediately if disabled.
-///
-/// # Safety
-/// The handoff page and all listed allocations must be writable identity mappings,
-/// exclusively owned by this boot. Parameters must contain valid Rust bool values.
-/// The predecessor's VPs and DMA must no longer access the new allocations.
-#[cfg(minimal_rt)]
-unsafe fn start(handoff_address: u64, finish: impl FnOnce(&sidecar_defs::SidecarOutput)) -> ! {
-    if handoff_address == 0 || !handoff_address.is_multiple_of(4096) {
-        fail(*b"KXHAND01", "kexec bootstrap: invalid handoff address");
-    }
-    // SAFETY: the caller supplies an exclusively owned, mapped handoff page.
-    let handoff = unsafe { (handoff_address as *const BootHandoff).read() };
-    if !handoff.validate(handoff_address) {
-        fail(*b"KXHAND02", "kexec bootstrap: invalid physical handoff");
-    }
-    unsafe extern "C" {
-        static __ehdr_start: u8;
-        static _end: u8;
-    }
-    let image_base = core::ptr::addr_of!(__ehdr_start) as u64;
-    let image_end = core::ptr::addr_of!(_end) as u64;
-    if image_base != handoff.bootstrap.base
-        || image_end > handoff.bootstrap.base + handoff.bootstrap.size
-    {
-        fail(
-            *b"KXIMAGE0",
-            "kexec bootstrap: loaded image bounds do not match handoff",
-        );
-    }
-    // SAFETY: the validated pages are exclusive, disjoint, aligned mappings;
-    // the caller initializes SidecarParams with valid field representations.
-    let (params, output, boot_params) = unsafe {
-        (
-            &mut *(handoff.sidecar_params as *mut SidecarParams),
-            &mut *(handoff.sidecar_output as *mut sidecar_defs::SidecarOutput),
-            &*(handoff.boot_params as *const loader_defs::linux::boot_params),
+    // SAFETY: the incoming image fits before the record page, and the region
+    // does not overlap the composite.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            handoff.sidecar.base as *const u8,
+            plan.region_base as *mut u8,
+            handoff.sidecar.size as usize,
         )
     };
-    if boot_params.hdr.type_of_loader >> 4 != 0x0d {
+    handoff.sidecar_entry = plan.region_base + (handoff.sidecar_entry - handoff.sidecar.base);
+    handoff.sidecar.base = plan.region_base;
+    handoff.runtime = PhysicalRange {
+        base: plan.region_base + plan.image_size,
+        size: plan.region_size - plan.image_size,
+    };
+    handoff.flags = 0;
+    if !handoff.validate(base + PAGE_ALIGNMENT) || validate_sidecar_params(handoff, params).is_err()
+    {
         fail(
-            *b"KXLOADER",
-            "kexec bootstrap: Linux boot parameters lack the kexec loader marker",
+            *b"KXCPUS00",
+            "kexec bootstrap: invalid sidecar CPU or memory assignment",
         );
     }
-    if handoff.flags & loader_defs::kexec::BOOT_FLAG_SIDECAR_DISABLED == 0 {
-        if validate_sidecar_params(&handoff, params).is_err() {
-            fail(
-                *b"KXCPUS00",
-                "kexec bootstrap: invalid sidecar CPU or memory assignment",
-            );
-        }
-        crate::arch::hypercall::uninitialize();
-        crate::hypercall::hvcall().initialize();
-        params.hypercall_page = crate::hypercall::hvcall().hypercall_page();
-        // SAFETY: the loader verified and relocated the incoming sidecar ELF;
-        // its entry is inside the validated, reserved executable allocation.
-        let sidecar_entry: extern "C" fn(&SidecarParams, &mut sidecar_defs::SidecarOutput) -> bool =
-            unsafe { core::mem::transmute(handoff.sidecar_entry) };
-        if !sidecar_entry(params, output) {
-            fail(
-                *b"KXSTART0",
-                "kexec bootstrap: sidecar initialization failed",
-            );
-        }
-        crate::hypercall::hvcall().uninitialize();
-    } else if params.node_count != 0 {
+
+    params.hypercall_page = crate::hypercall::hvcall().hypercall_page();
+    // SAFETY: the output page is zeroed, page aligned bootstrap metadata.
+    let output = unsafe { &mut *(handoff.sidecar_output as *mut SidecarOutput) };
+    // SAFETY: the loader verified and relocated the incoming sidecar ELF; its
+    // entry is inside the validated, reserved executable allocation.
+    let sidecar_entry: extern "C" fn(&SidecarParams, &mut SidecarOutput) -> bool =
+        unsafe { core::mem::transmute(handoff.sidecar_entry) };
+    log::info!(
+        "sidecar starting, {} nodes, {} cpus",
+        node_count,
+        plan.cpu_count
+    );
+    let start_reftime = minimal_rt::reftime::reference_time();
+    if !sidecar_entry(params, output) {
         fail(
-            *b"KXOFF000",
-            "kexec bootstrap: disabled sidecar has nonzero node count",
+            *b"KXSTART0",
+            "kexec bootstrap: sidecar initialization failed",
         );
     }
-    finish(output);
-    crate::rt::verify_stack_cookie();
-    // SAFETY: the verified Linux entry uses the existing x64 boot-shim ABI.
-    let kernel_entry: extern "C" fn(u64, &loader_defs::linux::boot_params) -> ! =
-        unsafe { core::mem::transmute(handoff.kernel_entry) };
-    kernel_entry(0, boot_params)
+    let end_reftime = minimal_rt::reftime::reference_time();
+
+    let params: &'static SidecarParams = params;
+    let output: &'static SidecarOutput = output;
+    let config = SidecarConfig {
+        num_cpus: plan.cpu_count as usize,
+        per_cpu_state: &params.initial_state,
+        node_params: &params.nodes[..node_count],
+        nodes: &output.nodes[..node_count],
+        start_reftime,
+        end_reftime,
+        kexec: None,
+        boot_cpus: Some(boot_cpus_list.as_str()),
+    };
+    log::info!(
+        "sidecar: boot_cpus parameter: {}",
+        config.kernel_command_line()
+    );
+    Some(config)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loader_defs::kexec::BOOTSTRAP_TIMES_PARAM;
-    use loader_defs::kexec::BOOTSTRAP_TIMES_WIDTH;
-    use loader_defs::kexec::PhysicalRange;
+    use loader_defs::kexec::SidecarPlanChunk;
     use sidecar_defs::SidecarNodeParams;
     use test_with_tracing::test;
     use zerocopy::FromZeros;
@@ -903,12 +950,12 @@ mod tests {
 
         let mut small = plan;
         small.chunks[1].arena_size -= 4096;
-        small.chunks[0].dt_reg_offset = 0;
         let (params, started) = assign(&small, &[]);
         assert_eq!(
             (params.node_count, started[0], started[1]),
-            (0, false, false)
+            (1, true, false)
         );
+        assert_eq!(boot_cpus(&small, &params).unwrap().as_str(), "0,32-63");
 
         let mut large = plan;
         large.cpu_count = NUM_CPUS_SUPPORTED_FOR_PER_CPU_STATE as u32 + 1;
@@ -920,93 +967,113 @@ mod tests {
         assert!(boot_cpus(&narrow, &assign(&narrow, &[]).0).is_none());
     }
 
-    #[test]
-    fn kexec_patches_padded_boot_cpus_in_place() {
-        let mut cmdline = *b"a boot_cpus=0-63     b\0junk";
-        assert!(patch_padded(&mut cmdline, BOOT_CPUS, "0,32", 8));
-        assert_eq!(&cmdline, b"a boot_cpus=0,32     b\0junk");
-        for (input, width, value) in [
-            (&b"a b"[..], 9, "0"),
-            (b"xboot_cpus=0-63      b", 9, "0"),
-            (b"boot_cpus 0-63       b", 9, "0"),
-            (b"boot_cpus=0-63 1     b", 9, "0"),
-            (b"boot_cpus=0-63      ", 9, "0123456789"),
-            (b"boot_cpus=0-63      b", 12, "0"),
-        ] {
-            assert!(!patch_padded(&mut input.to_vec(), BOOT_CPUS, value, width));
+    fn record_fixture() -> KexecBootRecord {
+        let range = |base, size| PhysicalRange { base, size };
+        KexecBootRecord {
+            magic: KexecBootRecord::MAGIC,
+            version: KexecBootRecord::VERSION,
+            header_size: size_of::<KexecBootRecord>() as u32,
+            parameter_region: range(0xa00_0000, 0x16_9000),
+            vtl2_reserved_region: range(0, 0),
+            log_buffer: range(0xb10_0000, 0x1000),
+            sidecar_image: range(0x900_0000, 0x2_0000),
+            persisted_state: range(0x800_0000, 0x4_0000),
+            used: range(0x800_0000, 0x400_0000),
+            memory: range(0x800_0000, 0x1000_0000),
+            kexec_sidecar_regions: [range(0, 0); 2],
+            reserved: [0; 2],
         }
     }
 
     #[test]
-    fn kexec_fills_bootstrap_times_placeholder() {
-        let mut cmdline = format!(
-            "a {BOOTSTRAP_TIMES_PARAM}={:width$} b",
-            "",
-            width = BOOTSTRAP_TIMES_WIDTH
-        )
-        .into_bytes();
-        let value = format!("{:016x},{:016x}", 1, u64::MAX);
-        assert!(patch_padded(
-            &mut cmdline,
-            BOOTSTRAP_TIMES_PARAM.as_bytes(),
-            &value,
-            BOOTSTRAP_TIMES_WIDTH
-        ));
+    fn kexec_shim_params_use_predecessor_layout() {
+        let record = record_fixture();
+        assert!(record.validate());
+        let heap = MemoryRange::new(0x2000_0000..0x2001_0000);
+        let p = kexec_shim_params(
+            &record,
+            0x3000_0000,
+            0x2000_1000,
+            heap,
+            0x4000_0000..0x4080_0000,
+        );
+        assert!(p.kexec_boot);
+        assert_eq!(p.isolation_type, IsolationType::None);
+        assert_eq!(p.cmdline_base, 0x2000_1000);
+        assert_eq!(p.kernel_entry_address, 0x3000_0000);
+        assert_eq!(p.initrd_size, 0x80_0000);
+        assert_eq!(p.parameter_region_start, 0xa00_0000);
+        assert_eq!(p.vtl2_reserved_region_size, 0);
+        assert_eq!(p.sidecar_size, 0x2_0000);
+        assert_eq!(p.used, MemoryRange::new(0x800_0000..0xc00_0000));
+        assert_eq!(p.persisted_state, MemoryRange::new(0x800_0000..0x804_0000));
+        assert_eq!(p.log_buffer, MemoryRange::new(0xb10_0000..0xb10_1000));
+        assert_eq!(p.heap, heap);
+        assert_eq!(p.memory_start_address, 0x800_0000);
+        assert_eq!(p.dt_start(), 0xa02_8000);
+    }
+
+    #[test]
+    fn kexec_maps_whole_large_pages() {
+        let range = |base, size| PhysicalRange { base, size };
         assert_eq!(
-            cmdline,
-            format!("a {BOOTSTRAP_TIMES_PARAM}={value} b").into_bytes()
+            large_page_span(range(0x20_1000, 0x1000)),
+            0x20_0000..0x40_0000
+        );
+        assert_eq!(
+            large_page_span(range(0x3f_f000, 0x2000)),
+            0x20_0000..0x60_0000
+        );
+        assert_eq!(
+            large_page_span(range(0x40_0000, 0x20_0000)),
+            0x40_0000..0x60_0000
         );
     }
 
     #[test]
-    fn kexec_retargets_only_four_cell_sidecar_reg() {
+    fn kexec_layout_keeps_every_planned_node() {
         let plan = plan_fixture();
-        let mut buf = vec![0; 0x1000];
-        let mut builder = fdt::builder::Builder::new(fdt::builder::BuilderConfig {
-            blob_buffer: &mut buf,
-            string_table_cap: 64,
-            memory_reservations: &[],
+        let arena = sidecar_defs::required_memory(32) as u64;
+        let offset = loader_defs::kexec::SIDECAR_REGION_IMAGE_SIZE;
+        assert_eq!(
+            layout_chunks(&plan).collect::<Vec<_>>(),
+            [[0, 32, offset, arena], [32, 32, offset + arena, arena]]
+        );
+        // A node this boot does not start stays in the layout.
+        let all_second: [u32; 31] = core::array::from_fn(|index| 33 + index as u32);
+        let (params, _) = assign(&plan, &all_second);
+        assert_eq!(params.node_count, 1);
+        assert_eq!(layout_chunks(&plan).count(), 2);
+    }
+
+    #[test]
+    fn kexec_marker_survives_linux_command_line_limit() {
+        // x64 Linux keeps only the first 2047 bytes of the command line.
+        const LINUX_COMMAND_LINE_SIZE: usize = 2048;
+        let record = record_fixture();
+        let p = kexec_shim_params(
+            &record,
+            0x3000_0000,
+            0x2000_1000,
+            MemoryRange::new(0x2000_0000..0x2001_0000),
+            0x4000_0000..0x4080_0000,
+        );
+        let mut partition_info = Box::new(crate::host_params::PartitionInfo::new());
+        partition_info.cmdline.push_str(&"x".repeat(3000));
+        let mut cmdline = Box::new(ArrayString::<{ crate::host_params::COMMAND_LINE_SIZE }>::new());
+        crate::build_kernel_command_line(crate::BuildKernelCommandLineParams {
+            params: &p,
+            cmdline: &mut cmdline,
+            partition_info: &partition_info,
+            can_trust_host: true,
+            is_confidential_debug: false,
+            sidecar: None,
+            vtl2_pool_supported: false,
         })
         .unwrap();
-        let p_reg = builder.add_string("reg").unwrap();
-        let p_other = builder.add_string("other").unwrap();
-        let len = builder
-            .start_node("")
-            .unwrap()
-            .start_node("sidecar")
-            .unwrap()
-            .add_u64_array(p_reg, &[0x1111, 0x1000, 0x2111, 0x40000])
-            .unwrap()
-            .add_u64_array(p_other, &[0x3333])
-            .unwrap()
-            .end_node()
-            .unwrap()
-            .end_node()
-            .unwrap()
-            .build(0)
-            .unwrap();
-        let fdt = &mut buf[..len];
-        let find = |fdt: &[u8], value: u64| {
-            fdt.windows(8)
-                .position(|w| w == value.to_be_bytes())
-                .unwrap() as u32
-        };
-        let reg = find(fdt, 0x1111);
-        assert!(fdt_reg_value(fdt, find(fdt, 0x3333)).is_none());
-        assert!(fdt_reg_value(fdt, reg + 8).is_none());
-        let range = fdt_reg_value(fdt, reg).unwrap();
-        let cells = chunk_reg(&plan, &plan.chunks[1]);
-        assert_eq!(
-            cells,
-            [
-                0x4000_0000 + plan.chunks[1].arena_offset,
-                4096,
-                0x4000_0000 + plan.chunks[1].arena_offset + 4096,
-                32 * 2 * 4096
-            ]
-        );
-        write_reg(fdt, range, cells);
-        assert_eq!(find(fdt, cells[0]), reg);
-        assert_eq!(find(fdt, cells[3]), reg + 24);
+        let marker = "OPENHCL_KEXEC_SERVICING=1 ";
+        let position = cmdline.find(marker).unwrap();
+        assert!(position + marker.len() < LINUX_COMMAND_LINE_SIZE);
+        assert_eq!(cmdline.matches("OPENHCL_KEXEC_SERVICING").count(), 1);
     }
 }
