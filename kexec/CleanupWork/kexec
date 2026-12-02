@@ -1,0 +1,419 @@
+[0.000000] Linux version 6.18.37-microsoft-hcl+ (hargar@UbuntuVM-22) (gcc (Ubuntu 11.4.0-1ubuntu1~22.04.3) 11.4.0, GNU ld (GNU Binutils for Ubuntu) 2.38) #1 SMP PREEMPT_DYNAMIC Wed Oct 21 19:50:16 UTC 2026
+[0.000000] Command line: loglevel=8 log_buf_len=128K printk.time=1 console_msg_format=syslog uio_hv_generic.no_mask=1 coredump_filter=0x33 cpufreq.off=1 cpuidle.off=1 cryptomgr.notests idle=halt initcall_blacklist=init_real_mode,sbf_init lpj=3000000 no_timer_check noxsave oops=panic panic_on_warn=0 panic_print=0 panic=-1 printk.devkmsg=on reboot=t rootfstype=tmpfs sysctl.vm.compaction_proactiveness=0 tsc=reliable unknown_nmi_panic=1 vfio_pci.ids=1414:00ba vfio.enable_unsafe_noiommu_mode=1 rdinit=/underhill-init OPENHCL_NVME_VFIO=1 hv_storvsc.storvsc_vcpus_per_sub_channel=2048 hv_storvsc.storvsc_max_hw_queues=2 hv_storvsc.storvsc_ringbuffer_size=0x8000 MIMALLOC_ARENA_EAGER_COMMIT=0 acpi=off iommu=off pci=off swiotlb=1,1 kho=on console=ttynull OPENHCL_NVME_KEEP_ALIVE=host,privatepool hv_vmbus.message_connection_id=0x800074 OPENHCL_IGVM_VTL2_GPA_POOL_CONFIG=release UNDERHILL_DIAG=1 HVLITE_LOG=info,underhill_core::worker=debug,state_unit=debug RUST_BACKTRACE=full boot_cpus=0,32
+[0.000000] KERNEL supported cpus:
+[0.000000] Intel GenuineIntel
+[0.000000] AMD AuthenticAMD
+[0.000000] BIOS-provided physical RAM map:
+[0.000000] BIOS-e820: [mem 0x0000000408000000-0x000000040803ffff] reserved
+[0.000000] BIOS-e820: [mem 0x0000000408040000-0x0000000408dfffff] usable
+[0.000000] BIOS-e820: [mem 0x0000000408e00000-0x0000000408e19fff] reserved
+[0.000000] BIOS-e820: [mem 0x0000000408e1a000-0x000000040a326fff] usable
+[0.000000] BIOS-e820: [mem 0x000000040a327000-0x000000040a352fff] reserved
+[0.000000] BIOS-e820: [mem 0x000000040a353000-0x000000040a392fff] usable
+[0.000000] BIOS-e820: [mem 0x000000040a393000-0x000000040a496fff] reserved
+[0.000000] BIOS-e820: [mem 0x000000040a497000-0x000000040a4adfff] usable
+[0.000000] BIOS-e820: [mem 0x000000040a4ae000-0x000000040a7effff] reserved
+[0.000000] BIOS-e820: [mem 0x000000040a7f0000-0x000000040a7fffff] usable
+[0.000000] BIOS-e820: [mem 0x000000040a800000-0x000000040affffff] reserved
+[0.000000] BIOS-e820: [mem 0x000000040b000000-0x0000000443bfffff] usable
+[0.000000] BIOS-e820: [mem 0x0000000443c00000-0x0000000447ffffff] reserved
+[0.000000] random: crng init done
+[0.000000] software IO TLB: area num 1.
+[0.000000] NX (Execute Disable) protection: active
+[0.000000] APIC: Static calls initialized
+[0.000000] Hypervisor detected: Microsoft Hyper-V
+[0.000000] Hyper-V: privilege flags low 0xae7f, high 0x3b8030, ext 0x62, hints 0x9e0e24, misc 0xe0bed7b2
+[0.000000] Hyper-V: Nested features: 0x0
+[0.000000] Hyper-V: LAPIC Timer Frequency: 0x1e8480
+[0.000000] Hyper-V: Using hypercall for remote TLB flush
+[0.000000] clocksource: hyperv_clocksource_tsc_page: mask: 0xffffffffffffffff max_cycles: 0x24e6a1710, max_idle_ns: 440795202120 ns
+[0.000000] clocksource: hyperv_clocksource_msr: mask: 0xffffffffffffffff max_cycles: 0x24e6a1710, max_idle_ns: 440795202120 ns
+[0.000000] Linux runs in Hyper-V Virtual Trust Level 0
+[0.000000] tsc: Detected 1999.997 MHz processor
+[0.000003] e820: update [mem 0x00000000-0x00000fff] usable ==> reserved
+[0.000005] e820: remove [mem 0x000a0000-0x000fffff] usable
+[0.000010] last_pfn = 0x443c00 max_arch_pfn = 0x1000000000
+[0.000010] x86/PAT: PAT support disabled because CONFIG_X86_PAT is disabled in the kernel.
+[0.000012] x86/PAT: Configuration [0-7]: WB  WT  UC- UC  WB  WT  UC- UC
+[0.000014] x2apic: enabled by BIOS, switching to x2apic ops
+[0.000015] last_pfn = 0x0 max_arch_pfn = 0x1000000000
+[0.000018] Using GB pages for direct mapping
+[0.000497] printk: log buffer data + meta data: 131072 + 458752 = 589824 bytes
+[0.000498] printk: early log buf free: 12752(77%)
+[0.000499] RAMDISK: [mem 0x43fdca000-0x4405fffff]
+[0.000562] OF: reserved mem: Reserved memory: No reserved-memory node in the DT
+[0.000713] NODE_DATA(0) allocated [mem 0x443b50fc0-0x443b55bff]
+[0.000750] Zone ranges:
+[0.000750] DMA      empty
+[0.000751] DMA32    empty
+[0.000752] Normal   [mem 0x0000000408040000-0x0000000443bfffff]
+[0.000753] Device   empty
+[0.000753] Movable zone start for each node
+[0.000754] Early memory node ranges
+[0.000754] node   0: [mem 0x0000000408040000-0x0000000408dfffff]
+[0.000755] node   0: [mem 0x0000000408e1a000-0x000000040a326fff]
+[0.000756] node   0: [mem 0x000000040a353000-0x000000040a392fff]
+[0.000756] node   0: [mem 0x000000040a497000-0x000000040a4adfff]
+[0.000757] node   0: [mem 0x000000040a7f0000-0x000000040a7fffff]
+[0.000757] node   0: [mem 0x000000040b000000-0x0000000443bfffff]
+[0.000758] Initmem setup node 0 [mem 0x0000000408040000-0x0000000443bfffff]
+[0.000782] On node 0, zone Normal: 64 pages in unavailable ranges
+[0.000814] On node 0, zone Normal: 26 pages in unavailable ranges
+[0.000815] On node 0, zone Normal: 44 pages in unavailable ranges
+[0.000818] On node 0, zone Normal: 260 pages in unavailable ranges
+[0.000824] On node 0, zone Normal: 834 pages in unavailable ranges
+[0.002145] On node 0, zone Normal: 2048 pages in unavailable ranges
+[0.002259] On node 0, zone Normal: 17408 pages in unavailable ranges
+[0.002303] APIC: Switched APIC routing to: physical x2apic
+[0.002304] IMCR and PIC compatibility mode.
+[0.002326] TSC deadline timer available
+[0.002328] CPU topo: Max. logical packages:   1
+[0.002329] CPU topo: Max. logical dies:       1
+[0.002329] CPU topo: Max. dies per package:   1
+[0.002332] CPU topo: Max. threads per core:   2
+[0.002332] CPU topo: Num. cores per package:    32
+[0.002333] CPU topo: Num. threads per package:  64
+[0.002334] CPU topo: Allowing 64 present CPUs plus 0 hotplug CPUs
+[0.002339] Cannot find an available gap in the 32-bit address range
+[0.002339] PCI devices with unassigned 32-bit BARs may not work!
+[0.002339] [mem 0x443d00000-0x4440fffff] available for PCI devices
+[0.002340] Booting paravirtualized kernel on Hyper-V
+[0.002345] clocksource: refined-jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 19112604462750000 ns
+[0.002351] setup_percpu: NR_CPUS:2048 nr_cpumask_bits:64 nr_cpu_ids:64 nr_node_ids:1
+[0.004620] percpu: Embedded 41 pages/cpu s127680 r8192 d32064 u262144
+[0.004625] pcpu-alloc: s127680 r8192 d32064 u262144 alloc=1*2097152
+[0.004627] pcpu-alloc: [0] 00 01 02 03 04 05 06 07 [0] 08 09 10 11 12 13 14 15
+[0.004632] pcpu-alloc: [0] 16 17 18 19 20 21 22 23 [0] 24 25 26 27 28 29 30 31
+[0.004636] pcpu-alloc: [0] 32 33 34 35 36 37 38 39 [0] 40 41 42 43 44 45 46 47
+[0.004640] pcpu-alloc: [0] 48 49 50 51 52 53 54 55 [0] 56 57 58 59 60 61 62 63
+[0.004657] Hyper-V: PV spinlocks enabled
+[0.004659] PV qspinlock hash table entries: 256 (order: 0, 4096 bytes, linear)
+[0.004663] Kernel command line: loglevel=8 log_buf_len=128K printk.time=1 console_msg_format=syslog uio_hv_generic.no_mask=1 coredump_filter=0x33 cpufreq.off=1 cpuidle.off=1 cryptomgr.notests idle=halt initcall_blacklist=init_real_mode,sbf_init lpj=3000000 no_timer_check noxsave oops=panic panic_on_warn=0 panic_print=0 panic=-1 printk.devkmsg=on reboot=t rootfstype=tmpfs sysctl.vm.compaction_proactiveness=0 tsc=reliable unknown_nmi_panic=1 vfio_pci.ids=1414:00ba vfio.enable_unsafe_noiommu_mode=1 rdinit=/underhill-init OPENHCL_NVME_VFIO=1 hv_storvsc.storvsc_vcpus_per_sub_channel=2048 hv_storvsc.storvsc_max_hw_queues=2 hv_storvsc.storvsc_ringbuffer_size=0x8000 MIMALLOC_ARENA_EAGER_COMMIT=0 acpi=off iommu=off pci=off swiotlb=1,1 kho=on console=ttynull OPENHCL_NVME_KEEP_ALIVE=host,privatepool hv_vmbus.message_connection_id=0x800074 OPENHCL_IGVM_VTL2_GPA_POOL_CONFIG=release UNDERHILL_DIAG=1 HVLITE_LOG=info,underhill_core::worker=debug,state_unit=debug RUST_BACKTRACE=full boot_cpus=0,32
+[0.004710] blacklisting initcall init_real_mode
+[0.004712] blacklisting initcall sbf_init
+[0.004727] Kernel: The 'panic_print' parameter is now deprecated. Please use 'panic_sys_info' and 'panic_console_replay' instead.
+[0.004824] Unknown kernel command line parameters "OPENHCL_NVME_VFIO=1 MIMALLOC_ARENA_EAGER_COMMIT=0 acpi=off OPENHCL_NVME_KEEP_ALIVE=host,privatepool OPENHCL_IGVM_VTL2_GPA_POOL_CONFIG=release UNDERHILL_DIAG=1 HVLITE_LOG=info,underhill_core::worker=debug,state_unit=debug RUST_BACKTRACE=full OPENHCL_KEXEC_BOOTSTRAP_TIMES=00000000196641ac,0000000019666828 OPENHCL_KEXEC_SERVICING=1", will be passed to user space.
+[0.004931] Dentry cache hash table entries: 131072 (order: 8, 1048576 bytes, linear)
+[0.004981] Inode-cache hash table entries: 65536 (order: 7, 524288 bytes, linear)
+[0.005810] Fallback order for Node 0: 0
+[0.005815] Built 1 zonelists, mobility grouping on.  Total pages: 241460
+[0.005816] Policy zone: Normal
+[0.005817] mem auto-init: stack:off, heap alloc:off, heap free:off
+[0.007366] SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=64, Nodes=1
+[0.007726] Dynamic Preempt: none
+[0.007988] rcu: Preemptible hierarchical RCU implementation.
+[0.007989] rcu: <09>RCU restricting CPUs from NR_CPUS=2048 to nr_cpu_ids=64.
+[0.007990] rcu: RCU calculated value of scheduler-enlistment delay is 10 jiffies.
+[0.007991] rcu: Adjusting geometry for rcu_fanout_leaf=16, nr_cpu_ids=64
+[0.008054] Using NULL legacy PIC
+[0.008055] NR_IRQS: 131328, nr_irqs: 1040, preallocated irqs: 0
+[0.008114] rcu: srcu_init: Setting srcu_struct sizes based on contention.
+[0.008117] Persistent clock returned invalid value
+[0.008252] APIC: Switch to symmetric I/O mode setup
+[0.008257] Hyper-V: Host Build 10.0.29667.1001-1-0
+[0.008258] Hyper-V: enabling crash_kexec_post_notifiers
+[0.008395] Hyper-V: Using IPI hypercalls
+[0.008399] APIC: send_IPI() replaced with hv_send_ipi()
+[0.008404] APIC: send_IPI_mask() replaced with hv_send_ipi_mask()
+[0.008406] APIC: send_IPI_mask_allbutself() replaced with hv_send_ipi_mask_allbutself()
+[0.008408] APIC: send_IPI_allbutself() replaced with hv_send_ipi_allbutself()
+[0.008409] APIC: send_IPI_all() replaced with hv_send_ipi_all()
+[0.008411] APIC: send_IPI_self() replaced with hv_send_ipi_self()
+[0.008473] APIC: wakeup_secondary_cpu_64() replaced with hv_vtl_wakeup_secondary_cpu()
+[0.008494] clocksource: tsc-early: mask: 0xffffffffffffffff max_cycles: 0x39a856ed927, max_idle_ns: 881590446804 ns
+[0.008501] Calibrating delay loop (skipped) preset value.. 600.00 BogoMIPS (lpj=3000000)
+[0.008575] x86/cpu: User Mode Instruction Prevention (UMIP) activated
+[0.008581] Last level iTLB entries: 4KB 0, 2MB 0, 4MB 0
+[0.008582] Last level dTLB entries: 4KB 0, 2MB 0, 4MB 0, 1GB 0
+[0.008591] mitigations: Enabled attack vectors: user_kernel, user_user, SMT mitigations: auto
+[0.008593] Speculative Store Bypass: Vulnerable
+[0.008594] Spectre V2 : Vulnerable
+[0.008595] RETBleed: Vulnerable
+[0.008595] Spectre V2 : User space: Vulnerable
+[0.008596] Spectre V1 : Vulnerable: __user pointer sanitization and usercopy barriers only; no swapgs barriers
+[0.008598] x86/fpu: x87 FPU will use FXSAVE
+[0.009953] Freeing SMP alternatives memory: 20K
+[0.009955] pid_max: default: 65536 minimum: 512
+[0.010103] Mount-cache hash table entries: 2048 (order: 2, 16384 bytes, linear)
+[0.010107] Mountpoint-cache hash table entries: 2048 (order: 2, 16384 bytes, linear)
+[0.010415] smpboot: CPU0: Intel(R) Xeon(R) Platinum 8460Y+ (family: 0x6, model: 0x8f, stepping: 0x8)
+[0.010584] Performance Events: unsupported CPU family 6 model 143 no PMU driver, software events only.
+[0.010590] signal: max sigframe size: 1040
+[0.010626] rcu: Hierarchical SRCU implementation.
+[0.010627] rcu: <09>Max phase no-delay instances is 1000.
+[0.010663] Timer migration: 2 hierarchy levels; 8 children per group; 2 crossnode level
+[0.011021] smp: Bringing up secondary CPUs ...
+[0.011096] smpboot: x86: Booting SMP configuration:
+[0.011096] .... node  #0, CPUs:       #32
+[0.018498] smp: Brought up 1 node, 2 CPUs
+[0.018498] smpboot: Total of 2 processors activated (1200.00 BogoMIPS)
+[0.018498] Memory: 721496K/965840K available (4433K kernel code, 480K rwdata, 1276K rodata, 928K init, 576K bss, 238392K reserved, 0K cma-reserved)
+[0.018498] devtmpfs: initialized
+[0.018498] x86/mm: Memory block size: 128MB
+[0.018498] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 19112604462750000 ns
+[0.018498] posixtimers hash table entries: 32768 (order: 7, 524288 bytes, linear)
+[0.018498] futex hash table entries: 16384 (1048576 bytes on 1 NUMA nodes, total 1024 KiB, linear).
+[0.018498] NET: Registered PF_NETLINK/PF_ROUTE protocol family
+[0.018498] initcall sbf_init blacklisted
+[0.018498] PCI: Fatal: No config space access function found
+[0.018498] iommu: Default domain type: Translated
+[0.018498] iommu: DMA domain TLB invalidation policy: lazy mode
+[0.018498] SCSI subsystem initialized
+[0.018498] hv_vmbus: VMBus is present in DeviceTree
+[0.018498] hv_vmbus: Vmbus version:5.3
+[0.018498] PCI: System does not support PCI
+[0.018498] clocksource: Switched to clocksource tsc-early
+[0.018498] NET: Registered PF_UNIX/PF_LOCAL protocol family
+[0.018498] clocksource: tsc: mask: 0xffffffffffffffff max_cycles: 0x39a856ed927, max_idle_ns: 881590446804 ns
+[0.018498] clocksource: Switched to clocksource tsc
+[0.018498] Unpacking initramfs...
+[0.029635] workingset: timestamp_bits=56 max_order=18 bucket_order=0
+[0.029731] io scheduler mq-deadline registered
+[0.030057] Serial: 8250/16550 driver, 4 ports, IRQ sharing enabled
+[0.030922] printk: legacy console [ttynull0] enabled
+[0.031526] hv_vmbus: registering driver uio_hv_generic
+[0.038544] VFIO - User Level meta-driver version: 0.3
+[0.038569] vfio_pci: add [1414:00ba[ffffffff:ffffffff]] class 0x000000/00000000
+[0.039108] NET: Registered PF_VSOCK protocol family
+[0.039111] hv_vmbus: registering driver hv_sock
+[0.039192] IPI shorthand broadcast: enabled
+[0.039676] sched_clock: Marking stable (30411839, 8498014)->(46229427, -7319574)
+[0.048666] Demotion targets for Node 0: null
+[0.048967] clk: Disabling unused clocks
+[0.130937] Freeing initrd memory: 8408K
+[0.131240] Freeing unused kernel image (initmem) memory: 928K
+[0.131244] Write protecting the kernel read-only data: 8192k
+[0.131902] Freeing unused kernel image (text/rodata gap) memory: 1708K
+[0.132168] Freeing unused kernel image (rodata/data gap) memory: 772K
+[0.132272] Freeing unused kernel image (bss_decrypted gap) memory: 316K
+[0.178508] Run /underhill-init as init process
+[0.178510] with arguments:
+[0.178510] /underhill-init
+[0.178510] with environment:
+[0.178511] HOME=/
+[0.178511] TERM=linux
+[0.178512] OPENHCL_NVME_VFIO=1
+[0.178512] MIMALLOC_ARENA_EAGER_COMMIT=0
+[0.178513] acpi=off
+[0.178513] OPENHCL_NVME_KEEP_ALIVE=host,privatepool
+[0.178513] OPENHCL_IGVM_VTL2_GPA_POOL_CONFIG=release
+[0.178514] UNDERHILL_DIAG=1
+[0.178514] HVLITE_LOG=info,underhill_core::worker=debug,state_unit=debug
+[0.178515] RUST_BACKTRACE=full
+[0.178515] OPENHCL_KEXEC_BOOTSTRAP_TIMES=00000000196641ac,0000000019666828
+[0.178516] OPENHCL_KEXEC_SERVICING=1
+[0.179647] underhill_init: Initial process: crate_name=underhill_init, crate_revision=aa5a0a499d410e2257b76d3e466fa5f62b2b1a9d, crate_branch=user/hargar/kexec-2026-6.18-igvm-clean
+[0.179661] underhill_init: Mounting filesystems
+[0.179744] underhill_init: Command line args: Options { setup_script: [], underhill_args: [] }
+[0.179746] underhill_init: Setting system resource limits and parameters
+[0.180028] underhill_init: Using 64 bytes of entropy from the host
+[0.180044] underhill_init: registered vfio-pci as driver for nvme
+[0.180105] underhill_init: running KERNEL_BOOT_TIME="171114952" "/bin/openvmm_hcl" "--pid" "/run/underhill.pid"
+[0.180282] underhill_init: loading kernel module /lib/modules/000/pci-hyperv-intf.ko:
+[0.181109] underhill_init: load complete for /lib/modules/000/pci-hyperv-intf.ko
+[0.181132] underhill_init: loading kernel module /lib/modules/001/pci-hyperv.ko:
+[0.182042] hv_vmbus: registering driver hv_pci
+[0.182104] underhill_init: load complete for /lib/modules/001/pci-hyperv.ko
+[0.182126] underhill_init: loading kernel module /lib/modules/999/hv_storvsc.ko: storvsc_vcpus_per_sub_channel=2048 storvsc_max_hw_queues=2 storvsc_ringbuffer_size=0x8000
+[0.182425] underhill_core: INFO  VMM process crate_name="build_info" crate_revision="aa5a0a499d410e2257b76d3e466fa5f62b2b1a9d" openhcl_version=""
+[0.182469] underhill_core: INFO  boot loader times start=0x897ca end=0x97519 sidecar_start=0x89c9e sidecar_end=0x914d2 elapsed=5.6655ms sidecar_elapsed=3.0772ms
+[0.182690] diag_server: INFO  control starting control_address=VmAddress(Address { cid: ffffffff, port: 1 })
+[0.182702] diag_server: INFO  data starting data_address=VmAddress(Address { cid: ffffffff, port: 2 })
+[0.182779] mesh_tracing: INFO  updated trace filter filter="info,underhill_core::worker=debug,state_unit=debug"
+[0.182878] hv_vmbus: registering driver hv_storvsc
+[0.182960] underhill_init: load complete for /lib/modules/999/hv_storvsc.ko
+[0.184929] mesh_tracing: INFO  updated trace filter filter="info,underhill_core::worker=debug,state_unit=debug"
+[0.185898] guest_emulation_transport::process_loop: INFO  [GET] version negotiated protocol=NICKEL_REV2
+[0.185981] misc mshv_hvcall: Hypercall allow map has been set, pid 54
+[0.186389] underhill_core::worker: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/dps:  device platform settings DevicePlatformSettings { smbios: Smbios { serial_number: [49, 49, 56, 54, 45, 49, 55, 56, 51, 45, 54, 48, 54, 54, 45, 48, 55, 54, 56, 45, 48, 49, 53, 51, 45, 49, 57, 52, 52, 45, 53, 57], base_board_serial_number: [49, 49, 56, 54, 45, 49, 55, 56, 51, 45, 54, 48, 54, 54, 45, 48, 55, 54, 56, 45, 48, 49, 53, 51, 45, 49, 57, 52, 52, 45, 53, 57], chassis_serial_number: [49, 49, 56, 54, 45, 49, 55, 56, 51, 45, 54, 48, 54, 54, 45, 48, 55, 54, 56, 45, 48, 49, 53, 51, 45, 49, 57, 52, 52, 45, 53, 57], chassis_asset_tag: [49, 49, 56, 54, 45, 49, 55, 56, 51, 45, 54, 48, 54, 54, 45, 48, 55, 54, 56, 45, 48, 49, 53, 51, 45, 49, 57, 52, 52, 45, 53, 57], system_manufacturer: [], system_product_name: [], system_version: [], system_sku_number: [], system_family: [], bios_lock_string: [], memory_device_serial_number: [], processor_manufacturer: [73, 110, 116, 1
+[0.186391] underhill_core::worker: 01, 108, 0], processor_version: [73, 110, 116, 101, 108, 40, 82, 41, 32, 88, 101, 111, 110, 40, 82, 41, 32, 80, 108, 97, 116, 105, 110, 117, 109, 32, 56, 52, 54, 48, 89, 43, 0], processor_id: 0, external_clock: 16000, max_speed: 4000, current_speed: 2000, processor_characteristics: 252, processor_family2: 179, processor_type: 3, voltage: 144, status: 65, processor_upgrade: 6 }, general: General { secure_boot_enabled: false, secure_boot_template: MicrosoftWindows, bios_guid: ee949614-8319-40ba-acdd-481cb8109d7c, console_mode: Default, battery_enabled: false, processor_idle_enabled: false, tpm_enabled: false, com1_enabled: false, com1_debugger_mode: false, com1_vmbus_redirector: false, com2_enabled: false, com2_debugger_mode: false, com2_vmbus_redirector: false, firmware_debugging_enabled: false, hibernation_enabled: false, suppress_attestation: Some(false), generation_id: Some([70, 87, 40, 60, 253, 29, 184, 235, 60, 147, 147, 206, 109,
+[0.186394] underhill_core::worker: 88, 191, 103]), legacy_memory_map: false, pause_after_boot_failure: false, pxe_ip_v6: false, measure_additional_pcrs: true, disable_frontpage: false, disable_sha384_pcr: false, media_present_enabled_by_default: false, vpci_boot_enabled: false, memory_protection_mode: Disabled, default_boot_always_attempt: false, num_lock_enabled: false, pcat_boot_device_order: [Optical, HardDrive, Network, Floppy], vpci_instance_filter: None, nvdimm_count: 0, psp_enabled: false, vmbus_redirection_enabled: true, always_relay_host_mmio: false, vtl2_settings: None, is_servicing_scenario: false, watchdog_enabled: false, firmware_mode_is_pcat: false, imc_enabled: false, cxl_memory_enabled: false, efi_diagnostics_log_level: DEFAULT, guest_state_lifetime: Default, guest_state_encryption_policy: None, management_vtl_features: ManagementVtlFeatures { strict_encryption_policy: false, load_firmware_supported: false, control_ak_cert_provisioning: false, attempt_
+[0.186396] underhill_core::worker: ak_cert_callback: false, tx_only_serial_port: false }, force_dma_bounce_enabled: false, hardware_sealing_policy: None }, acpi_tables: [] }
+[0.188664] underhill_core::worker: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:  restored servicing state from persisted memory saved_state_len=0x1e0c2 dt_parse=1.933675ms header=10.49<c2><b5>s map=5.177<c2><b5>s copy=55.375<c2><b5>s decode=131.379<c2><b5>s
+[0.188787] underhill_core::worker: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  kernel boot time kernel_boot_time_ns=0xa3301c8
+[0.188848] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="[INFO] read_from_dt: persisted_state_header present=false, sidecar=Enabled { enable_logging: false, cpu_threshold: Some(100) }"
+[0.188862] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="[INFO] reading topology from host device tree"
+[0.188867] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="[INFO] reclaim device tree memory 40a353000-40a393000"
+[0.188872] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="[INFO] persisted state region sized to MemoryRange {"
+[0.188877] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="    start: 0x408000000,"
+[0.188883] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="    end: 0x408040000,"
+[0.188888] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="}, remainder MemoryRange {"
+[0.188892] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="    start: 0x408040000,"
+[0.188897] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="    end: 0x408200000,"
+[0.188902] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="}"
+[0.188907] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="[INFO] vtl2 gpa pool coming from heuristics table: Release"
+[0.188912] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="[INFO] Extrapolated VTL2 DMA hint: 17408 pages (68 MiB) for 64 VPs and 1024 MiB VTL2 memory"
+[0.188917] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="[INFO] allocated VTL2 pool at MemoryRange {"
+[0.188922] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="    start: 0x443c00000,"
+[0.188927] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="    end: 0x448000000,"
+[0.188931] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="}"
+[0.188936] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="[INFO] openhcl_boot: logging enabled"
+[0.188941] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="[INFO] serial configuration: None"
+[0.188946] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="[INFO] sidecar: created node index=0 base_vp=0 vp_count=32 vnode=0"
+[0.188951] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="[INFO] sidecar: created node index=1 base_vp=32 vp_count=32 vnode=0"
+[0.188956] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="[INFO] sidecar: reserved kexec regions MemoryRange {"
+[0.188961] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="    start: 0x40a800000,"
+[0.188966] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="    end: 0x40ac00000,"
+[0.188970] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="} and MemoryRange {"
+[0.188975] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="    start: 0x40ac00000,"
+[0.188980] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="    end: 0x40b000000,"
+[0.188984] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="}"
+[0.188989] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="[INFO] sidecar starting, 2 nodes, 64 cpus, 0x342000 total bytes"
+[0.188994] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="[INFO] sidecar: boot_cpus parameter: boot_cpus=0,32"
+[0.189001] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="[INFO] uninitializing hypercalls"
+[0.189005] underhill_core::loader::vtl2_config: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  openhcl_boot log line="[INFO] about to jump to kernel"
+[0.189244] underhill_core::worker: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  memory allocation mode memory_allocation_mode=Host
+[0.189250] underhill_core::worker: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  vtl2 ram vtl2_ram="0x408000000-0x448000000"
+[0.189257] underhill_core::worker: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  overriding dps to enable default_boot_always_attempt
+[0.189264] underhill_core::worker: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  flush logs result duration_us=0xb4
+[0.189670] underhill_core::worker: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  vtl0 ram vtl0_ram="0x0-0xf8000000(0), 0x100000000-0x408000000(0)"
+[0.189696] underhill_core::worker: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  vtl0 mmio vtl0_mmio="0xf8000000-0x100000000, 0xfe0000000-0x1000000000"
+[0.189729] underhill_core::worker: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  shared pool shared_pool=""
+[0.189808] vmgs::storage: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  vmgs_capacity=0x4000000
+[0.189846] underhill_core::worker: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  enabling alias map alias_map=0x200000000000
+[0.190098] sidecar_client: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  sidecar client initialized with 2 node(s) layout=[0..20, 20..40]
+[0.190119] misc mshv_hvcall: Hypercall allow map has been set, pid 54
+[0.190243] underhill_mem::init: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  Skipping VTL 1 memory map creation
+[0.190253] openhcl_dma_manager: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  create dma manager shared_ranges=[] private_ranges=[MemoryRange { start: 443c00000, end: 448000000 }] vtom=0x0 isolation_type=None
+[0.190268] misc mshv_hvcall: Hypercall allow map has been set, pid 54
+[0.190274] underhill_core::worker: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  starting guest memory self test
+[0.190289] underhill_core::worker: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  guest memory self test complete
+[0.191297] underhill_core::dispatch::vtl2_settings_worker: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:new_initial_controllers:  Initial VTL2 settings vtl2_settings=None config_timeout_in_seconds=0x5
+[0.191370] underhill_core::nvme_manager::manager: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  starting nvme manager vp_count=0x40 save_restore_supported=true saved_state=true
+[0.191486] underhill_core::nvme_manager::manager: INFO nvme_manager_restore:nvme_manager_worker_restore:  nvme manager worker restored 0 devices
+[0.191534] underhill_core::worker: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  NVMe VFIO manager initialized, setting up resolver nvme_vfio=true save_restore_supported=true
+[0.192339] underhill_core::worker: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  Underhill MNF enabled? enable_mnf=false
+[0.192367] vmbus_server::channels: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/new_underhill_vm{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:  Limiting VmBus connections to version version=MaxVersionInfo { version: 60000, feature_flags: FeatureFlags { guest_specified_signal_parameters: true, channel_interrupt_redirection: true, modify_connection: true, client_id: false, confidential_channels: false, pause_resume: false, server_specified_monitor_pages: false, gpa_pinning: true } }
+[0.192411] vmbus_client::saved_state: INFO  channel restored key={525074dc-8985-46e2-8057-a307dc18a502}-{1eccfd72-4b41-45ef-b73a-4a6e44c12924}-0 state=Opened
+[0.192425] vmbus_client::saved_state: INFO  channel restored key={f8e65716-3cb3-4a06-9a60-1889c5cccab5}-{99221fa0-24ad-11e2-be98-001aa01bbf6e}-0 state=Offered
+[0.192432] vmbus_client::saved_state: INFO  channel restored key={cfa8b69e-5b4a-4cc0-b98b-8ba1a1f3f95a}-{58f75a6d-d949-4320-99e1-a2a2576d581c}-0 state=Opened
+[0.192448] vmbus_client::saved_state: INFO  channel restored key={f912ad6d-2b17-48ea-bd65-f927a61c7684}-{d34b2567-b9b6-42b9-8778-0a4ec0b955bf}-0 state=Opened
+[0.192454] vmbus_client::saved_state: INFO  channel restored key={da0a7802-e377-4aac-8e77-0558eb1073f8}-{5620e0c7-8062-4dce-aeb7-520c7ef76171}-0 state=Opened
+[0.192468] vmbus_client::saved_state: INFO  channel restored key={3375baf4-9e15-4b30-b765-67acb10d607b}-{4487b255-b88c-403f-bb51-d1f69cf17f87}-0 state=Offered
+[0.192474] vmbus_client::saved_state: INFO  channel restored key={57164f39-9115-4e78-ab55-382f3bd5422d}-{fd149e91-82e0-4a7d-afa6-2a4166cbd7c0}-0 state=Opened
+[0.192492] vmbus_client::saved_state: INFO  channel restored key={a9a0f4e7-5a45-4d96-b827-8a841e8c03e6}-{242ff919-07db-4180-9c2e-b86cb68c8c55}-0 state=Opened
+[0.192498] vmbus_client::saved_state: INFO  channel restored key={0e0b6031-5213-4934-818b-38d90ced39db}-{b6650ff7-33bc-4840-8048-e0676786f393}-0 state=Offered
+[0.192512] vmbus_client::saved_state: INFO  channel restored key={35fa2e29-ea23-4236-96ae-3a6ebacba440}-{2450ee40-33bf-4fbd-892e-9fb06e9214cf}-0 state=Opened
+[0.192519] vmbus_client::saved_state: INFO  channel restored key={276aacf4-ac15-426c-98dd-7521ad3f01fe}-{f5bee29c-1741-4aad-a4c2-8fdedb46dcc2}-0 state=Offered
+[0.192528] vmbus_client::saved_state: INFO  channel restored key={ba6163d9-04a1-4d29-b605-72e2ffb1dc7f}-{31e26bcb-1173-4589-9021-6e886ddc520d}-0 state=Opened
+[0.192534] vmbus_client::saved_state: INFO  channel restored key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-0 state=Opened
+[0.192544] vmbus_client::saved_state: INFO  channel restored key={9527e630-d0ae-497b-adce-e80ab0175caf}-{2dd1ce17-079e-403c-b352-a1921ee207ee}-0 state=Opened
+[0.192563] vmbus_client::saved_state: INFO  channel restored key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-1 state=Opened
+[0.192570] vmbus_client::saved_state: INFO  channel restored key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-2 state=Opened
+[0.192579] vmbus_client::saved_state: INFO  channel restored key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-3 state=Opened
+[0.192596] vmbus_client::saved_state: INFO  channel restored key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-4 state=Opened
+[0.192602] vmbus_client::saved_state: INFO  channel restored key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-5 state=Opened
+[0.192611] vmbus_client::saved_state: INFO  channel restored key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-6 state=Opened
+[0.192618] vmbus_client::saved_state: INFO  channel restored key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-7 state=Opened
+[0.192727] vmbus_server::channels: INFO  new channel offer_id=OfferId(0) key={525074dc-8985-46e2-8057-a307dc18a502}-{1eccfd72-4b41-45ef-b73a-4a6e44c12924}-0 confidential_ring_buffer=false confidential_external_memory=false
+[0.192766] vmbus_server::channels: INFO  new channel offer_id=OfferId(1) key={f8e65716-3cb3-4a06-9a60-1889c5cccab5}-{99221fa0-24ad-11e2-be98-001aa01bbf6e}-0 confidential_ring_buffer=false confidential_external_memory=false
+[0.192799] vmbus_server::channels: INFO  new channel offer_id=OfferId(2) key={cfa8b69e-5b4a-4cc0-b98b-8ba1a1f3f95a}-{58f75a6d-d949-4320-99e1-a2a2576d581c}-0 confidential_ring_buffer=false confidential_external_memory=false
+[0.192836] vmbus_server::channels: INFO  new channel offer_id=OfferId(3) key={f912ad6d-2b17-48ea-bd65-f927a61c7684}-{d34b2567-b9b6-42b9-8778-0a4ec0b955bf}-0 confidential_ring_buffer=false confidential_external_memory=false
+[0.192892] vmbus_server::channels: INFO  new channel offer_id=OfferId(4) key={da0a7802-e377-4aac-8e77-0558eb1073f8}-{5620e0c7-8062-4dce-aeb7-520c7ef76171}-0 confidential_ring_buffer=false confidential_external_memory=false
+[0.192928] vmbus_server::channels: INFO  new channel offer_id=OfferId(5) key={3375baf4-9e15-4b30-b765-67acb10d607b}-{4487b255-b88c-403f-bb51-d1f69cf17f87}-0 confidential_ring_buffer=false confidential_external_memory=false
+[0.192963] vmbus_server::channels: INFO  new channel offer_id=OfferId(6) key={57164f39-9115-4e78-ab55-382f3bd5422d}-{fd149e91-82e0-4a7d-afa6-2a4166cbd7c0}-0 confidential_ring_buffer=false confidential_external_memory=false
+[0.193004] vmbus_server::channels: INFO  new channel offer_id=OfferId(7) key={a9a0f4e7-5a45-4d96-b827-8a841e8c03e6}-{242ff919-07db-4180-9c2e-b86cb68c8c55}-0 confidential_ring_buffer=false confidential_external_memory=false
+[0.193053] vmbus_server::channels: INFO  new channel offer_id=OfferId(8) key={35fa2e29-ea23-4236-96ae-3a6ebacba440}-{2450ee40-33bf-4fbd-892e-9fb06e9214cf}-0 confidential_ring_buffer=false confidential_external_memory=false
+[0.193086] vmbus_server::channels: INFO  new channel offer_id=OfferId(9) key={276aacf4-ac15-426c-98dd-7521ad3f01fe}-{f5bee29c-1741-4aad-a4c2-8fdedb46dcc2}-0 confidential_ring_buffer=false confidential_external_memory=false
+[0.193194] vmbus_server::channels: INFO  new channel offer_id=OfferId(a) key={ba6163d9-04a1-4d29-b605-72e2ffb1dc7f}-{31e26bcb-1173-4589-9021-6e886ddc520d}-0 confidential_ring_buffer=false confidential_external_memory=false
+[0.193251] vmbus_server::channels: INFO  new channel offer_id=OfferId(b) key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-0 confidential_ring_buffer=false confidential_external_memory=false
+[0.193289] vmbus_server::channels: INFO  new channel offer_id=OfferId(c) key={9527e630-d0ae-497b-adce-e80ab0175caf}-{2dd1ce17-079e-403c-b352-a1921ee207ee}-0 confidential_ring_buffer=false confidential_external_memory=false
+[0.193337] vmbus_server::channels: INFO  new channel offer_id=OfferId(d) key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-1 confidential_ring_buffer=false confidential_external_memory=false
+[0.193375] vmbus_server::channels: INFO  new channel offer_id=OfferId(e) key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-2 confidential_ring_buffer=false confidential_external_memory=false
+[0.193435] vmbus_server::channels: INFO  new channel offer_id=OfferId(f) key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-3 confidential_ring_buffer=false confidential_external_memory=false
+[0.193471] vmbus_server::channels: INFO  new channel offer_id=OfferId(10) key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-4 confidential_ring_buffer=false confidential_external_memory=false
+[0.193508] vmbus_server::channels: INFO  new channel offer_id=OfferId(11) key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-5 confidential_ring_buffer=false confidential_external_memory=false
+[0.193541] vmbus_server::channels: INFO  new channel offer_id=OfferId(12) key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-6 confidential_ring_buffer=false confidential_external_memory=false
+[0.193565] vmbus_server::channels: INFO  new channel offer_id=OfferId(13) key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-7 confidential_ring_buffer=false confidential_external_memory=false
+[0.194268] vmbus_server::channels: INFO  new channel offer_id=OfferId(14) key={0e0b6031-5213-4934-818b-38d90ced39db}-{b6650ff7-33bc-4840-8048-e0676786f393}-0 confidential_ring_buffer=true confidential_external_memory=false
+[0.194327] vmbus_relay_intercept_device: INFO  matching channel offered offer=OfferInfo { offer: OfferChannel { interface_id: 0e0b6031-5213-4934-818b-38d90ced39db, instance_id: b6650ff7-33bc-4840-8048-e0676786f393, rsvd: [0, 0, 0, 0], flags: OfferFlags { enumerate_device_interface: true, confidential_ring_buffer: false, confidential_external_memory: false, require_pinned_external_memory: false, named_pipe_mode: true, tlnpi_provider: false }, mmio_megabytes: 0, user_defined: UserDefinedData([040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000]), subchannel_index: 0, mmio_megabytes_optional: 0, channel_id: ChannelId(9), monitor_id: ff, monitor_allocated: 0, is_dedicated: 1, connection_id: 2009 }, guest_to_host_interrupt: Interrupt { inner: InterruptInner }, request_send: SenderCore(Ma
+[0.194330] vmbus_relay_intercept_device: nuallyDrop { value: MaybeDangling(Queue { remote: OnceLock(<uninit>), local: Mutex { data: LocalQueue { messages: ErasedVecDeque { cap: 0, head: 0, len: 0 }, ports: [], waker: Some(Waker { data: 0x3bddc0e03c0, vtable: 0x7feb033ef6d8 }), remote: false, receiver_gone: false, remove_closed: false, new_handler: 0x7feb024ccb70 } }, receiver: UnsafeCell { .. } }) }), revoke_recv: ManuallyDrop { value: MaybeDangling(OneshotReceiverCore(Slot { state: Mutex { data: Waiting(None) }, receiver: UnsafeCell { .. } })) } }
+[0.194578] vmbus_client: INFO  opening channel on host channel_id=0x9 key={0e0b6031-5213-4934-818b-38d90ced39db}-{b6650ff7-33bc-4840-8048-e0676786f393}-0
+[0.200227] hyperv_ic_guest::shutdown: INFO  version negotiated framework_version=3.0 message_version=3.2
+[0.200350] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:device_state_change{ device="vmtime"}:  device state change complete duration=19.969<c2><b5>s
+[0.200379] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:  waiting on dependency device="chipset" dependency="ioapic" operation="restore"
+[0.200388] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:  waiting on dependency device="lines/irq" dependency="ioapic" operation="restore"
+[0.200413] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:device_state_change{ device="ioapic"}:  device state change complete duration=14.348<c2><b5>s
+[0.200429] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:  waiting on dependency device="lines/gpe0" dependency="pm" operation="restore"
+[0.200435] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:  waiting on dependency device="pm" dependency="lines/irq" operation="restore"
+[0.200489] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:  waiting on dependency device="uefi" dependency="lines/gpe0" operation="restore"
+[0.200496] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:  waiting on dependency device="rtc" dependency="lines/irq" operation="restore"
+[0.200511] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:  waiting on dependency device="vmbus_relay" dependency="vmbus" operation="restore"
+[0.200517] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:  waiting on dependency device="shutdown_ic:b6650ff7-33bc-4840-8048-e0676786f393" dependency="vmbus" operation="restore"
+[0.200524] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:  waiting on dependency device="partition" dependency="chipset" operation="restore"
+[0.200531] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:  waiting on dependency device="chipset" dependency="pm" operation="restore"
+[0.200694] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:device_state_change{ device="pm"}:  device state change complete duration=147.987<c2><b5>s
+[0.200709] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:  waiting on dependency device="chipset" dependency="uefi" operation="restore"
+[0.200738] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:device_state_change{ device="rtc"}:  device state change complete duration=188.057<c2><b5>s
+[0.200761] vmbus_server::channels::saved_state: INFO  channel restored key={525074dc-8985-46e2-8057-a307dc18a502}-{1eccfd72-4b41-45ef-b73a-4a6e44c12924}-0 state=Open
+[0.200767] vmbus_server::channels::saved_state: INFO  channel restored key={f8e65716-3cb3-4a06-9a60-1889c5cccab5}-{99221fa0-24ad-11e2-be98-001aa01bbf6e}-0 state=Closed
+[0.200773] vmbus_server::channels::saved_state: INFO  channel restored key={cfa8b69e-5b4a-4cc0-b98b-8ba1a1f3f95a}-{58f75a6d-d949-4320-99e1-a2a2576d581c}-0 state=Open
+[0.200778] vmbus_server::channels::saved_state: INFO  channel restored key={f912ad6d-2b17-48ea-bd65-f927a61c7684}-{d34b2567-b9b6-42b9-8778-0a4ec0b955bf}-0 state=Open
+[0.200784] vmbus_server::channels::saved_state: INFO  channel restored key={da0a7802-e377-4aac-8e77-0558eb1073f8}-{5620e0c7-8062-4dce-aeb7-520c7ef76171}-0 state=Open
+[0.200789] vmbus_server::channels::saved_state: INFO  channel restored key={3375baf4-9e15-4b30-b765-67acb10d607b}-{4487b255-b88c-403f-bb51-d1f69cf17f87}-0 state=Closed
+[0.200797] vmbus_server::channels::saved_state: INFO  channel restored key={57164f39-9115-4e78-ab55-382f3bd5422d}-{fd149e91-82e0-4a7d-afa6-2a4166cbd7c0}-0 state=Open
+[0.200803] vmbus_server::channels::saved_state: INFO  channel restored key={a9a0f4e7-5a45-4d96-b827-8a841e8c03e6}-{242ff919-07db-4180-9c2e-b86cb68c8c55}-0 state=Open
+[0.200808] vmbus_server::channels::saved_state: INFO  channel restored key={35fa2e29-ea23-4236-96ae-3a6ebacba440}-{2450ee40-33bf-4fbd-892e-9fb06e9214cf}-0 state=Open
+[0.200815] vmbus_server::channels::saved_state: INFO  channel restored key={276aacf4-ac15-426c-98dd-7521ad3f01fe}-{f5bee29c-1741-4aad-a4c2-8fdedb46dcc2}-0 state=Closed
+[0.200821] vmbus_server::channels::saved_state: INFO  channel restored key={ba6163d9-04a1-4d29-b605-72e2ffb1dc7f}-{31e26bcb-1173-4589-9021-6e886ddc520d}-0 state=Open
+[0.200826] vmbus_server::channels::saved_state: INFO  channel restored key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-0 state=Open
+[0.200832] vmbus_server::channels::saved_state: INFO  channel restored key={9527e630-d0ae-497b-adce-e80ab0175caf}-{2dd1ce17-079e-403c-b352-a1921ee207ee}-0 state=Open
+[0.200837] vmbus_server::channels::saved_state: INFO  channel restored key={0e0b6031-5213-4934-818b-38d90ced39db}-{b6650ff7-33bc-4840-8048-e0676786f393}-0 state=Open
+[0.200842] vmbus_server::channels::saved_state: INFO  channel restored key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-1 state=Open
+[0.200847] vmbus_server::channels::saved_state: INFO  channel restored key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-2 state=Open
+[0.200855] vmbus_server::channels::saved_state: INFO  channel restored key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-3 state=Open
+[0.200860] vmbus_server::channels::saved_state: INFO  channel restored key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-4 state=Open
+[0.200865] vmbus_server::channels::saved_state: INFO  channel restored key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-5 state=Open
+[0.200870] vmbus_server::channels::saved_state: INFO  channel restored key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-6 state=Open
+[0.200875] vmbus_server::channels::saved_state: INFO  channel restored key={f8615163-df3e-46c5-913f-f2d2f965ed0e}-{50f05d00-56d3-42c7-bf23-407a92a441cf}-7 state=Open
+[0.200928] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:device_state_change{ device="uefi"}:  device state change complete duration=204.158<c2><b5>s
+[0.201505] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:device_state_change{ device="vmbus"}:  device state change complete duration=590.469<c2><b5>s
+[0.223663] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:device_state_change{ device="vmbus_relay"}:  device state change complete duration=22.119047ms
+[0.223679] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:device_state_change{ device="shutdown_ic:b6650ff7-33bc-4840-8048-e0676786f393"}:  device state change complete duration=21.353629ms
+[0.223912] state_unit: DEBUG worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:device_state_change{ device="partition"}:  device state change complete duration=22.959729ms
+[0.223932] state_unit: INFO worker_new{ name="UnderhillWorker" action="new"}:init:init/restore{ correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d}:restore_units:state_change{ operation="restore"}:  state change complete duration=23.618429ms
+[0.224053] underhill_core: INFO  vm worker started
+[0.224123] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="vmtime"}:  device state change complete duration=32.516<c2><b5>s
+[0.224194] state_unit: DEBUG state_change{ operation="start"}:  waiting on dependency device="chipset" dependency="ioapic" operation="start"
+[0.224200] state_unit: DEBUG state_change{ operation="start"}:  waiting on dependency device="lines/irq" dependency="ioapic" operation="start"
+[0.224247] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="ioapic"}:  device state change complete duration=9.003<c2><b5>s
+[0.224272] state_unit: DEBUG state_change{ operation="start"}:  waiting on dependency device="lines/gpe0" dependency="pm" operation="start"
+[0.224278] state_unit: DEBUG state_change{ operation="start"}:  waiting on dependency device="pm" dependency="lines/irq" operation="start"
+[0.224336] state_unit: DEBUG state_change{ operation="start"}:  waiting on dependency device="uefi" dependency="lines/gpe0" operation="start"
+[0.224345] state_unit: DEBUG state_change{ operation="start"}:  waiting on dependency device="rtc" dependency="lines/irq" operation="start"
+[0.224361] state_unit: DEBUG state_change{ operation="start"}:  waiting on dependency device="vmbus_relay" dependency="vmbus" operation="start"
+[0.224367] state_unit: DEBUG state_change{ operation="start"}:  waiting on dependency device="shutdown_ic:b6650ff7-33bc-4840-8048-e0676786f393" dependency="vmbus" operation="start"
+[0.224375] state_unit: DEBUG state_change{ operation="start"}:  waiting on dependency device="partition" dependency="chipset" operation="start"
+[0.224383] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="input"}:  device state change complete duration=218.795<c2><b5>s
+[0.224397] state_unit: DEBUG state_change{ operation="start"}:  waiting on dependency device="chipset" dependency="pm" operation="start"
+[0.224478] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="lines/irq"}:  device state change complete duration=66.237<c2><b5>s
+[0.224540] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="pm"}:  device state change complete duration=7.804<c2><b5>s
+[0.224578] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="missing-serial"}:  device state change complete duration=267.652<c2><b5>s
+[0.224617] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="io-delay-0xed"}:  device state change complete duration=312.927<c2><b5>s
+[0.224642] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="missing-vmware-backdoor"}:  device state change complete duration=335.792<c2><b5>s
+[0.224674] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="missing-gameport"}:  device state change complete duration=363.348<c2><b5>s
+[0.224710] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="missing-superio"}:  device state change complete duration=392.789<c2><b5>s
+[0.224746] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="missing-pic"}:  device state change complete duration=424.158<c2><b5>s
+[0.224781] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="missing-pit"}:  device state change complete duration=454.31<c2><b5>s
+[0.224817] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="missing-pci"}:  device state change complete duration=486.412<c2><b5>s
+[0.224852] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="missing-dma"}:  device state change complete duration=516.38<c2><b5>s
+[0.224912] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="rtc"}:  device state change complete duration=8.119<c2><b5>s
+[0.224924] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="lines/bsp_lint"}:  device state change complete duration=568.049<c2><b5>s
+[0.224934] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="vmbus"}:  device state change complete duration=573.926<c2><b5>s
+[0.224961] state_unit: DEBUG state_change{ operation="start"}:  waiting on dependency device="chipset" dependency="uefi" operation="start"
+[0.225004] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="lines/gpe0"}:  device state change complete duration=29.348<c2><b5>s
+[0.225022] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="vmbus_relay"}:  device state change complete duration=74.078<c2><b5>s
+[0.225032] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="shutdown_ic:b6650ff7-33bc-4840-8048-e0676786f393"}:  device state change complete duration=75.298<c2><b5>s
+[0.225060] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="uefi"}:  device state change complete duration=34.011<c2><b5>s
+[0.225086] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="chipset"}:  device state change complete duration=5.2<c2><b5>s
+[0.228530] state_unit: DEBUG state_change{ operation="start"}:device_state_change{ device="partition"}:  device state change complete duration=3.418276ms
+[0.228542] state_unit: INFO state_change{ operation="start"}:  state change complete duration=4.46414ms
+[0.228567] underhill_core::dispatch: INFO  resuming VM correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d blackout_time_ms=0x100 blackout_time="256.1636ms"
+[0.228594] underhill_core::dispatch: INFO  servicing blackout phases correlation_id=d7619300-0470-46b1-b8ae-346fd7b4182d method="kexec" total=Some(256.1636ms) phases=Some([("stop", 1.9093ms), ("save", 1.89ms), ("shutdown", 226.6<c2><b5>s), ("flush", 190.5<c2><b5>s), ("kexec_prep", 163.3<c2><b5>s), ("kexec_jump", 13.5725ms), ("bootstrap", 985.2<c2><b5>s), ("kernel_init", 194.6617ms), ("settings", 476.3<c2><b5>s), ("state_read", 2.2055ms), ("state_fixup", 58.8<c2><b5>s), ("vm_config", 1.012ms), ("vm_vmgs", 73.9<c2><b5>s), ("vm_memory", 476.8<c2><b5>s), ("vm_attestation", 582.5<c2><b5>s), ("vm_partition", 359.7<c2><b5>s), ("vm_controllers", 303.5<c2><b5>s), ("vm_chipset", 787.9<c2><b5>s), ("vm_vmbus", 1.2538ms), ("vm_vpci", 22.9<c2><b5>s), ("vm_network", 2.8<c2><b5>s), ("vm_vmbus_devices", 900.2<c2><b5>s), ("vm_finish", 5.3086ms), ("restore", 24.1393ms), ("restore_notify", 2.7<c2><b5>s), ("resume_wait", 74.2<c2><b5>s), ("start", 4.5231ms)])
+[9.925444] virt_mshv_vtl::processor: INFO  sidecar exit
+[9.925458] virt_mshv_vtl::processor: INFO  sidecar exit reason=Exit(Io { port: 28, write: true })
+[9.925974] underhill_core::vp: INFO  thread spawned for sidecar VP, waiting to online cpu=0xa
+[9.926772] underhill_core::vp: INFO  onlining sidecar VP cpu=0xa
+[9.998781] mshv_vtl_sidecar 40a880000.sidecar: cpu 10: removing from sidecar
+[9.998859] mshv_vtl_sidecar 40a880000.sidecar: cpu 10: remove complete
+[9.998863] smpboot: Booting Node 0 Processor 10 APIC 0xa

@@ -1,0 +1,48 @@
+## Handoff: Kexec vs Host Servicing
+
+The handoff from the old instance to the new kernel is the only stretch where
+kexec does less work than host servicing. Every other blackout phase runs the
+same code in both paths.
+
+### The step kexec does faster
+
+| | Host servicing | Kexec |
+|---|---|---|
+| Phases | `handoff` 16.9 + `bootloader` 3.4 = **~20.3 ms** | `kexec_prep` ~0.2 + `kexec_jump` 9.7–13.6 + `bootstrap` ~1.0 = **~11–15 ms** |
+| Saved state | Sent to the host over GET, then fetched back after restart | Written into the persisted region in local memory (~0.2 ms) |
+| Restart | Host resets VTL2 and loads the IGVM pages into memory during blackout | Images staged before VM stop; the jump just copies them within VTL2, with no hash (KHO) |
+| Boot code before Linux | Full `openhcl_boot`: parse the host device tree and persisted state, plan memory, build the device tree and command line, start sidecar | Small bootstrap: patch the command line, start the new sidecar |
+
+### Time saved in each row
+
+Medians, with the range in brackets:
+
+| Row | Host servicing | Kexec | Saved |
+|---|---|---|---|
+| Saved state | Inside `handoff`, not measured separately | `kexec_prep` 0.16 ms (0.14–0.19) | Can't be separated from restart |
+| Restart | Inside `handoff`, not measured separately | `kexec_jump` 9.8 ms (9.7–13.6) | Can't be separated from saved state |
+| **Saved state + restart** | `handoff` 16.9 ms (16.5–21.2) | 9.9 ms | **~7 ms** |
+| **Boot code before Linux** | `bootloader` 3.5 ms (3.4–3.6), including ~1.0 ms (0.9–1.1) of sidecar startup | `bootstrap` 0.94 ms (0.89–0.99), including sidecar startup | **~2.5 ms** |
+| **Total** | ~20.4 ms | ~10.8 ms | **~9.5 ms** |
+
+- **Saved state and restart can't be split on the host side.** Host
+  servicing's `handoff` runs from the log flush to the next boot shim start:
+  encoding the state, `send_servicing_state` over GET, and the host resetting
+  VTL2 and loading the IGVM pages. The outgoing instance's logs after the
+  flush are lost, and there are no host-side timestamps. On the kexec side,
+  `kexec_prep` (encode, persist, sidecar prepare) is only 0.16 ms, so most of
+  the ~7 ms saving likely comes from the restart, but that is not measured.
+- **Boot code:** `openhcl_boot` takes ~2.5 ms without sidecar (2.50–2.61 ms in
+  the sidecar-off runs), and sidecar startup adds ~0.9–1.1 ms. The kexec
+  bootstrap does its whole job, including starting the new sidecar, in
+  ~0.94 ms, so the saving is roughly `openhcl_boot`'s non-sidecar work.
+- **KHO is what makes kexec win here.** Without KHO, `kexec_jump` was
+  109.7 ms (purgatory hash), and this stretch would be ~90 ms slower than host
+  servicing.
+- **One `kexec_jump` outlier:** 13.6 ms in 1 of 7 runs (the 70 MiB manifest
+  build); the other six were 9.7–9.8 ms.
+
+- **Update, parallel teardown (kernel `dae4b5b375a0`):** `kexec_jump` is now
+  4.98 ms median (4.85–5.31), so kexec's handoff is ~6.1 ms and the saving
+  is ~14 ms. See `vtl2-restart-window.md` for a step-by-step breakdown and
+  the instrumentation that splits host servicing's `handoff`.
