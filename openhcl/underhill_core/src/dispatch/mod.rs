@@ -629,7 +629,6 @@ impl LoadedVm {
         }
 
         let running = self.state_units.is_running();
-        let mut devices_shutdown = false;
         // INSTRUMENTATION: the host restarts VTL2 right after it acks the
         // saved state, so map the ack record before the blackout starts.
         let host_ack = crate::loader::vtl2_config::HostAckRecorder::new(
@@ -648,11 +647,19 @@ impl LoadedVm {
                 correlation_id,
                 deadline,
                 capabilities_flags,
-                &mut devices_shutdown,
+                &mut false,
                 None,
             )
             .await
-        {
+            .and_then(|state| {
+                if let Some(TestScenarioConfig::SaveFail) = self.test_configuration {
+                    tracing::info!(
+                        "Test configuration SERVICING_SAVE_FAIL is set. Failing the save."
+                    );
+                    return Err(anyhow::anyhow!("Simulated servicing save failure"));
+                }
+                Ok(state)
+            }) {
             Ok(state) => {
                 let state_buf = mesh::payload::encode(state);
                 tracing::info!(
@@ -690,9 +697,6 @@ impl LoadedVm {
                     .await
                     .context("failed to notify host of servicing-while-paused failure")?;
 
-                if devices_shutdown {
-                    return Err(err.context("servicing failed after device shutdown"));
-                }
                 if running {
                     self.start(Some(correlation_id)).await;
                 }
@@ -889,6 +893,7 @@ impl LoadedVm {
         if self.isolation.is_isolated() {
             anyhow::bail!("Servicing is not yet supported for isolated VMs");
         }
+        let is_kexec = kexec_storage.is_some();
 
         // Start a servicing timeout thread on its own executor in a new thread.
         // Do this to avoid any tasks that may block the current threadpool
@@ -962,7 +967,10 @@ impl LoadedVm {
             let save_complete = self.partition.reference_time();
             state.init_state.correlation_id = Some(correlation_id);
 
-            if let Some(TestScenarioConfig::SaveFail) = self.test_configuration {
+            // Host servicing fails the save in `handle_servicing_request`.
+            // Kexec fails it here, before devices shut down, so that the VM
+            // can resume.
+            if is_kexec && matches!(self.test_configuration, Some(TestScenarioConfig::SaveFail)) {
                 anyhow::bail!("Simulated servicing save failure");
             }
 
@@ -1047,9 +1055,7 @@ impl LoadedVm {
         let mut state = match r {
             Ok(state) => state,
             Err(err) => {
-                if !*devices_shutdown {
-                    self.resume_drivers();
-                }
+                self.resume_drivers();
                 return Err(err);
             }
         };
@@ -1075,7 +1081,16 @@ impl LoadedVm {
                 .map_err(anyhow::Error::from)
                 .and_then(|x| x.map_err(anyhow::Error::from))
                 .err()
-                .map(|err| truncate_on_char_boundary(format!("{err:#}"), FLUSH_LOGS_ERROR_MAX_LEN));
+                .map(|err| {
+                    let err = format!("{err:#}");
+                    // The kexec state's room was reserved before devices shut
+                    // down, so bound what is added after that.
+                    if is_kexec {
+                        truncate_on_char_boundary(err, FLUSH_LOGS_ERROR_MAX_LEN)
+                    } else {
+                        err
+                    }
+                });
 
             servicing::FlushLogsResult {
                 duration_us: now.elapsed().as_micros() as u64,
@@ -1395,9 +1410,9 @@ impl LoadedVm {
     }
 }
 
-/// Most bytes of log flush error text saved with the servicing state. It is
-/// added after devices shut down, so it must fit the room kexec reserves
-/// beforehand.
+/// Most bytes of log flush error text that kexec saves with the servicing
+/// state. It is added after devices shut down, so it must fit the room kexec
+/// reserves beforehand.
 const FLUSH_LOGS_ERROR_MAX_LEN: usize = 1024;
 const _: () =
     assert!(FLUSH_LOGS_ERROR_MAX_LEN + 512 <= crate::loader::vtl2_config::POST_SHUTDOWN_HEADROOM);
