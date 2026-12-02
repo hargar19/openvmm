@@ -118,12 +118,19 @@ pub(super) struct StagedKexec {
     pub sidecar_record: Option<SidecarRecordTarget>,
 }
 
+/// Stage the incoming IGVM's kernel, initrd and boot shim, then load them with
+/// `kexec_file_load`.
+///
+/// Takes the IGVM by value so that it, and each extracted part, is freed as
+/// soon as it has been staged. The kernel reads both staged files into its own
+/// buffers while it loads them, which is when memory use peaks.
 pub(super) fn prepare_kexec(
-    igvm_data: &[u8],
+    igvm_data: Vec<u8>,
     sidecar_running: bool,
     boot_dt: &ParsedBootDtInfo,
 ) -> anyhow::Result<StagedKexec> {
-    let payload = extract_payload(igvm_data).context("failed to extract servicing IGVM")?;
+    let mut payload = extract_payload(&igvm_data).context("failed to extract servicing IGVM")?;
+    drop(igvm_data);
     anyhow::ensure!(
         payload.command_line.is_some(),
         "incoming IGVM lacks the kexec boot shim inputs (requires descriptor V4)"
@@ -137,12 +144,14 @@ pub(super) fn prepare_kexec(
     let plan = sidecar.as_ref().map(|sidecar| &*sidecar.plan);
     let kernel =
         stage_kernel(&payload, plan, &record).context("failed to stage servicing kernel")?;
-    let initrd = stage_file(&payload.initrd, "openhcl-kexec-initrd")
-        .context("failed to stage servicing initrd")?;
+    let initrd = std::mem::take(&mut payload.initrd);
     drop(payload);
+    let initrd_file =
+        stage_file(&initrd, "openhcl-kexec-initrd").context("failed to stage servicing initrd")?;
+    drop(initrd);
     // The bootstrap builds the command line and device tree; kexec only
     // provides the boot parameters they are linked into.
-    kexec_sys::kexec_file_load(kernel.as_raw_fd(), initrd.as_raw_fd(), c"", 0)
+    kexec_sys::kexec_file_load(kernel.as_raw_fd(), initrd_file.as_raw_fd(), c"", 0)
         .context("kexec_file_load failed")?;
     Ok(StagedKexec {
         sidecar_record: sidecar.map(|sidecar| SidecarRecordTarget {
@@ -1306,7 +1315,7 @@ mod tests {
         assert!(payload.command_line.is_none());
         assert!(stage_kernel(&payload, None, &record_fixture()).is_err());
         assert!(
-            prepare_kexec(&fixture.image(), false, &boot_dt_fixture())
+            prepare_kexec(fixture.image(), false, &boot_dt_fixture())
                 .unwrap_err()
                 .to_string()
                 .contains("requires descriptor V4")
@@ -1333,7 +1342,7 @@ mod tests {
         );
         assert_eq!(payload.initrd, fixture.initrd);
         assert!(
-            prepare_kexec(&fixture.image(), true, &boot_dt_fixture())
+            prepare_kexec(fixture.image(), true, &boot_dt_fixture())
                 .unwrap_err()
                 .to_string()
                 .contains("active sidecar")
@@ -1383,7 +1392,7 @@ mod tests {
     #[test]
     fn sidecar_handoff_is_rejected_before_staging() {
         let fixture = Fixture::new(0).with_sidecar();
-        let error = prepare_kexec(&fixture.image(), false, &boot_dt_fixture()).unwrap_err();
+        let error = prepare_kexec(fixture.image(), false, &boot_dt_fixture()).unwrap_err();
         assert!(error.to_string().contains("requires descriptor V4"));
     }
 

@@ -726,11 +726,10 @@ impl LoadedVm {
         }
 
         let staged = kexec_prepare::prepare_kexec(
-            &igvm_data,
+            igvm_data,
             self.partition.sidecar_enabled(),
             self.runtime_params.parsed_openhcl_boot(),
         );
-        drop(igvm_data);
         let staged = match staged {
             Ok(staged) => staged,
             Err(err) => {
