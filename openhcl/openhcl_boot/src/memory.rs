@@ -578,6 +578,15 @@ impl AddressSpaceManager {
         )
     }
 
+    /// Returns the VTL2 RAM that Linux gets, in bytes: the RAM left after
+    /// reserved ranges such as the private pool and sidecar are carved out.
+    pub fn usable_vtl2_ram(&self) -> u64 {
+        self.vtl2_ranges()
+            .filter(|&(_, typ)| typ == MemoryVtlType::VTL2_RAM)
+            .map(|(range, _)| range.len())
+            .sum()
+    }
+
     /// Returns an iterator for reserved VTL2 ranges that should not be
     /// described as ram to the kernel.
     pub fn reserved_vtl2_ranges(

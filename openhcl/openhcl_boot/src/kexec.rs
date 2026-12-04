@@ -439,6 +439,7 @@ pub unsafe fn start_composite(boot_params: u64) -> ! {
         is_confidential_debug,
         sidecar: sidecar.as_ref(),
         vtl2_pool_supported: address_space.has_vtl2_pool(),
+        usable_vtl2_ram: address_space.usable_vtl2_ram(),
     })
     .unwrap();
     step_times.push(("cmdline", Some(minimal_rt::reftime::reference_time())));
@@ -1069,11 +1070,54 @@ mod tests {
             is_confidential_debug: false,
             sidecar: None,
             vtl2_pool_supported: false,
+            // Include the KHO options, which come before the marker.
+            usable_vtl2_ram: 1 << 30,
         })
         .unwrap();
         let marker = "OPENHCL_KEXEC_SERVICING=1 ";
         let position = cmdline.find(marker).unwrap();
         assert!(position + marker.len() < LINUX_COMMAND_LINE_SIZE);
         assert_eq!(cmdline.matches("OPENHCL_KEXEC_SERVICING").count(), 1);
+    }
+
+    #[test]
+    fn kho_is_enabled_only_for_large_non_isolated_vtl2() {
+        let record = record_fixture();
+        let mut p = kexec_shim_params(
+            &record,
+            0x3000_0000,
+            0x2000_1000,
+            MemoryRange::new(0x2000_0000..0x2001_0000),
+            0x4000_0000..0x4080_0000,
+        );
+        let partition_info = Box::new(crate::host_params::PartitionInfo::new());
+        let mut kho = |isolation_type, usable_vtl2_ram| {
+            p.isolation_type = isolation_type;
+            let mut cmdline =
+                Box::new(ArrayString::<{ crate::host_params::COMMAND_LINE_SIZE }>::new());
+            crate::build_kernel_command_line(crate::BuildKernelCommandLineParams {
+                params: &p,
+                cmdline: &mut cmdline,
+                partition_info: &partition_info,
+                can_trust_host: true,
+                is_confidential_debug: false,
+                sidecar: None,
+                vtl2_pool_supported: false,
+                usable_vtl2_ram,
+            })
+            .unwrap();
+            let on = cmdline.contains("kho=on kho_scratch=0,64M,0 ");
+            assert_eq!(on, cmdline.contains("kho"));
+            on
+        };
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(
+            kho(IsolationType::None, 256 * MIB),
+            cfg!(target_arch = "x86_64")
+        );
+        assert!(!kho(IsolationType::None, 256 * MIB - 1));
+        assert!(!kho(IsolationType::Vbs, 1024 * MIB));
+        assert!(!kho(IsolationType::Snp, 1024 * MIB));
+        assert!(!kho(IsolationType::Tdx, 1024 * MIB));
     }
 }

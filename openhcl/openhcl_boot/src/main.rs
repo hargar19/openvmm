@@ -84,6 +84,8 @@ struct BuildKernelCommandLineParams<'a> {
     is_confidential_debug: bool,
     sidecar: Option<&'a SidecarConfig<'a>>,
     vtl2_pool_supported: bool,
+    /// VTL2 RAM that Linux gets, in bytes.
+    usable_vtl2_ram: u64,
 }
 
 /// Read and setup the underhill kernel command line into the specified buffer.
@@ -98,6 +100,7 @@ fn build_kernel_command_line(
         is_confidential_debug,
         sidecar,
         vtl2_pool_supported,
+        usable_vtl2_ram,
     } = fn_params;
 
     // For reference:
@@ -257,9 +260,23 @@ fn build_kernel_command_line(
         }
     }
 
-    // Kexec servicing stages its images in KHO scratch memory.
-    if cfg!(target_arch = "x86_64") && !params.isolation_type.is_hardware_isolated() {
-        write!(cmdline, "kho=on ")?;
+    // Kexec servicing stages its images in KHO scratch memory, so the kernel
+    // skips the purgatory hash. Only non-isolated VMs use kexec servicing.
+    //
+    // Reserve one 64 MiB area instead of the default of twice the kernel's
+    // early allocations, globally and per node. Every kexec segment must fit
+    // in it, and it must stay a multiple of the 2 MiB pageblock size. After
+    // boot, only movable allocations can use it, so small VTL2s go without KHO
+    // and pay for the purgatory hash instead.
+    //
+    // 6.18 names the size option `kho_scratch=`; newer kernels name it
+    // `kho_bootmem=`.
+    const KHO_MIN_USABLE_VTL2_RAM: u64 = 256 * 1024 * 1024;
+    if cfg!(target_arch = "x86_64")
+        && params.isolation_type == IsolationType::None
+        && usable_vtl2_ram >= KHO_MIN_USABLE_VTL2_RAM
+    {
+        write!(cmdline, "kho=on kho_scratch=0,64M,0 ")?;
     }
 
     // Enable the com3 console by default if it's available and we're not
@@ -934,6 +951,7 @@ fn shim_main(shim_params_raw_offset: isize) -> ! {
         is_confidential_debug,
         sidecar: sidecar.as_ref(),
         vtl2_pool_supported: address_space.has_vtl2_pool(),
+        usable_vtl2_ram: address_space.usable_vtl2_ram(),
     })
     .unwrap();
 

@@ -178,9 +178,14 @@ of the kexec handoff phases with the sum of host servicing's `handoff`,
 
 x86 `kexec_file_load` hashes every loaded segment before entering the new
 kernel, which costs about 4 ms per MiB in the unaccelerated purgatory. The
-boot shim adds `kho=on` for non-isolated x64 VMs, so kexec handover (KHO)
-places every segment in its scratch memory, which holds no DMA targets, and
-the outgoing kernel skips the hash. Without KHO and with
+boot shim adds `kho=on kho_scratch=0,64M,0` for non-isolated x64 VMs whose
+VTL2 gives Linux at least 256 MiB of RAM, after the private pool and other
+reserved ranges. Kexec handover (KHO) then places every segment in a single
+64 MiB scratch area, which holds no DMA targets, and the outgoing kernel
+skips the hash. All segments must fit in that area; if they don't,
+`kexec_file_load` fails during staging and the VM keeps running. After boot,
+only movable allocations can use the scratch area, so smaller VTL2s go
+without KHO and pay for the hash (about 100 ms). Without KHO and with
 `CONFIG_KEXEC_VERIFY_DIGEST_IN_KERNEL`, the outgoing kernel checks the same
 digest with its accelerated SHA-256 library after device shutdown, and the
 purgatory skips its own check only after a match.
