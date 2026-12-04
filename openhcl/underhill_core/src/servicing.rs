@@ -7,6 +7,7 @@ pub use state::*;
 
 use crate::worker::FirmwareType;
 use anyhow::Context as _;
+use cvm_tracing::CVM_ALLOWED;
 use vmcore::save_restore::SavedStateBlob;
 
 pub(crate) fn is_kexec_servicing_boot() -> bool {
@@ -15,6 +16,33 @@ pub(crate) fn is_kexec_servicing_boot() -> bool {
 
 fn kexec_servicing_marker(value: Option<&std::ffi::OsStr>) -> bool {
     value == Some(std::ffi::OsStr::new("1"))
+}
+
+impl KexecStagingMemory {
+    /// INSTRUMENTATION: log the staging memory. `source` says which instance
+    /// staged the kexec.
+    pub(crate) fn log(&self, source: &'static str) {
+        let lowest = [self.low_extract_kib, self.low_stage_kib, self.low_load_kib]
+            .into_iter()
+            .filter(|&low| low != 0)
+            .min()
+            .unwrap_or(0);
+        tracing::info!(
+            CVM_ALLOWED,
+            source,
+            igvm_kib = self.igvm_bytes / 1024,
+            before_kib = self.before_kib,
+            low_extract_kib = self.low_extract_kib,
+            low_stage_kib = self.low_stage_kib,
+            low_load_kib = self.low_load_kib,
+            low_load_non_cma_free_kib = self.low_load_non_cma_free_kib,
+            after_load_kib = self.after_load_kib,
+            after_close_kib = self.after_close_kib,
+            peak_use_kib = self.before_kib.saturating_sub(lowest),
+            load_samples = self.load_samples,
+            "kexec staging memory"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -47,6 +75,17 @@ mod tests {
                 save_complete: 200,
                 shutdown_complete: 300,
                 flush_complete: 400,
+                kexec_staging_memory: Some(super::KexecStagingMemory {
+                    igvm_bytes: 1,
+                    before_kib: 2,
+                    low_extract_kib: 3,
+                    low_stage_kib: 4,
+                    low_load_kib: 5,
+                    low_load_non_cma_free_kib: 6,
+                    after_load_kib: 7,
+                    after_close_kib: 8,
+                    load_samples: 9,
+                }),
             }),
         };
         let encoded = mesh::payload::encode(saved);
@@ -95,6 +134,46 @@ mod state {
         pub shutdown_complete: u64,
         #[mesh(4)]
         pub flush_complete: u64,
+        /// VTL2 free memory while the outgoing instance staged the kexec.
+        #[mesh(5)]
+        pub kexec_staging_memory: Option<KexecStagingMemory>,
+    }
+
+    /// INSTRUMENTATION: VTL2 free memory while staging a kexec, in KiB from
+    /// `/proc/meminfo`. Zero means not measured.
+    #[derive(Debug, Default, PartialEq, Eq, Protobuf)]
+    #[mesh(package = "underhill")]
+    pub struct KexecStagingMemory {
+        /// Size of the received IGVM, in bytes.
+        #[mesh(1)]
+        pub igvm_bytes: u64,
+        /// `MemAvailable` when staging started, with the IGVM received.
+        #[mesh(2)]
+        pub before_kib: u64,
+        /// Lowest `MemAvailable` while extracting the payload from the IGVM.
+        #[mesh(3)]
+        pub low_extract_kib: u64,
+        /// Lowest `MemAvailable` while writing the memfds.
+        #[mesh(4)]
+        pub low_stage_kib: u64,
+        /// Lowest `MemAvailable` during `kexec_file_load`.
+        #[mesh(5)]
+        pub low_load_kib: u64,
+        /// Lowest `MemFree` minus `CmaFree` during `kexec_file_load`: free
+        /// memory the kernel's unmovable kexec buffers can use. KHO scratch
+        /// counts as CMA.
+        #[mesh(6)]
+        pub low_load_non_cma_free_kib: u64,
+        /// `MemAvailable` after `kexec_file_load`, with the memfds still open.
+        #[mesh(7)]
+        pub after_load_kib: u64,
+        /// `MemAvailable` after the memfds were closed.
+        #[mesh(8)]
+        pub after_close_kib: u64,
+        /// Background samples taken during `kexec_file_load`. Zero means the
+        /// low point inside the syscall was not sampled.
+        #[mesh(9)]
+        pub load_samples: u32,
     }
 
     /// Servicing state needed to optimize emuplat glue on restore.

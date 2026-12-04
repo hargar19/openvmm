@@ -5,6 +5,7 @@
 
 mod composite;
 mod sidecar_plan;
+mod staging_memory;
 
 use crate::nvme_manager::save_restore_helpers::VPInterruptState;
 use anyhow::Context;
@@ -116,6 +117,8 @@ pub(super) struct SidecarRecordTarget {
 #[derive(Debug)]
 pub(super) struct StagedKexec {
     pub sidecar_record: Option<SidecarRecordTarget>,
+    /// INSTRUMENTATION: VTL2 free memory while staging.
+    pub staging_memory: Option<crate::servicing::KexecStagingMemory>,
 }
 
 /// Stage the incoming IGVM's kernel, initrd and boot shim, then load them with
@@ -129,8 +132,27 @@ pub(super) fn prepare_kexec(
     sidecar_running: bool,
     boot_dt: &ParsedBootDtInfo,
 ) -> anyhow::Result<StagedKexec> {
+    // INSTRUMENTATION: log VTL2 free memory while staging, including when
+    // staging fails.
+    let igvm_bytes = igvm_data.len() as u64;
+    let mut memory = staging_memory::Sampler::start();
+    let result = stage_and_load(igvm_data, sidecar_running, boot_dt, &mut memory);
+    let report = memory.finish(igvm_bytes);
+    report.log("this instance");
+    let mut staged = result?;
+    staged.staging_memory = Some(report);
+    Ok(staged)
+}
+
+fn stage_and_load(
+    igvm_data: Vec<u8>,
+    sidecar_running: bool,
+    boot_dt: &ParsedBootDtInfo,
+    memory: &mut staging_memory::Sampler,
+) -> anyhow::Result<StagedKexec> {
     let mut payload = extract_payload(&igvm_data).context("failed to extract servicing IGVM")?;
     drop(igvm_data);
+    memory.enter(staging_memory::Phase::Stage);
     anyhow::ensure!(
         payload.command_line.is_some(),
         "incoming IGVM lacks the kexec boot shim inputs (requires descriptor V4)"
@@ -151,13 +173,16 @@ pub(super) fn prepare_kexec(
     drop(initrd);
     // The bootstrap builds the command line and device tree; kexec only
     // provides the boot parameters they are linked into.
+    memory.enter(staging_memory::Phase::Load);
     kexec_sys::kexec_file_load(kernel.as_raw_fd(), initrd_file.as_raw_fd(), c"", 0)
         .context("kexec_file_load failed")?;
+    memory.loaded();
     Ok(StagedKexec {
         sidecar_record: sidecar.map(|sidecar| SidecarRecordTarget {
             gpa: sidecar.record_gpa,
             cpu_count: sidecar.plan.cpu_count,
         }),
+        staging_memory: None,
     })
 }
 

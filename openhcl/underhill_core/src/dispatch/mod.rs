@@ -730,7 +730,7 @@ impl LoadedVm {
             self.partition.sidecar_enabled(),
             self.runtime_params.parsed_openhcl_boot(),
         );
-        let staged = match staged {
+        let mut staged = match staged {
             Ok(staged) => staged,
             Err(err) => {
                 tracelimit::error_ratelimited!(CVM_ALLOWED, %correlation_id, error = %format!("{err:#}"),
@@ -755,7 +755,7 @@ impl LoadedVm {
                 Some(&mut storage),
             )
             .await;
-        let state = match result {
+        let mut state = match result {
             Ok(state) => state,
             Err(err) => {
                 drop(storage);
@@ -775,6 +775,11 @@ impl LoadedVm {
             }
         };
         let storage = storage.expect("kexec state storage is reserved before devices shut down");
+        // INSTRUMENTATION: the successor logs the staging memory. It fits in
+        // the headroom reserved for what is added after devices shut down.
+        if let Some(timings) = &mut state.timings {
+            timings.kexec_staging_memory = staged.staging_memory.take();
+        }
         let sidecar_record = staged.sidecar_record.as_ref().map(|target| {
             kexec_prepare::sidecar_record(
                 target,
@@ -1044,6 +1049,7 @@ impl LoadedVm {
                 save_complete,
                 shutdown_complete: self.partition.reference_time(),
                 flush_complete: 0,
+                kexec_staging_memory: None,
             });
 
             Ok(state)
@@ -1434,6 +1440,7 @@ mod tests {
     use super::truncate_on_char_boundary;
     use crate::loader::vtl2_config::POST_SHUTDOWN_HEADROOM;
     use crate::servicing::FlushLogsResult;
+    use crate::servicing::KexecStagingMemory;
     use crate::servicing::ServicingTimings;
     use test_with_tracing::test;
 
@@ -1453,6 +1460,17 @@ mod tests {
             save_complete: u64::MAX,
             shutdown_complete: u64::MAX,
             flush_complete: u64::MAX,
+            kexec_staging_memory: Some(KexecStagingMemory {
+                igvm_bytes: u64::MAX,
+                before_kib: u64::MAX,
+                low_extract_kib: u64::MAX,
+                low_stage_kib: u64::MAX,
+                low_load_kib: u64::MAX,
+                low_load_non_cma_free_kib: u64::MAX,
+                after_load_kib: u64::MAX,
+                after_close_kib: u64::MAX,
+                load_samples: u32::MAX,
+            }),
         });
         // Allow for the field tags and length prefixes of both values, and the
         // longer length prefixes of the messages that enclose them.

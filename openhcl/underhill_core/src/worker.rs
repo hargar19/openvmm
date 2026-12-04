@@ -605,6 +605,9 @@ impl UnderhillVmWorker {
         let correlation_id = (servicing_state.as_ref()).and_then(|s| s.init_state.correlation_id);
         let servicing_timeline = servicing_state.as_mut().and_then(|state| {
             let timings = state.timings.take()?;
+            if let Some(memory) = &timings.kexec_staging_memory {
+                memory.log("previous instance");
+            }
             let mut timeline = crate::reference_time::ServicingTimeline::default();
             timeline.record("stop_begin", state.init_state.vm_stop_reference_time);
             timeline.record("stop", timings.stop_complete);
