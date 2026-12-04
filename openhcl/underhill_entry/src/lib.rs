@@ -3,7 +3,6 @@
 
 //! The entry point for the underhill environment.
 
-#![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 
 // Use mimalloc instead of the system malloc for performance.
@@ -14,6 +13,20 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 #[cfg(feature = "mem-profile-tracing")]
 static GLOBAL: dhat::Alloc = dhat::Alloc;
+
+/// Gives memory that mimalloc keeps after it is freed back to the kernel.
+#[cfg(not(feature = "mem-profile-tracing"))]
+// UNSAFETY: Calling a mimalloc C function.
+#[expect(unsafe_code)]
+fn collect_mimalloc() {
+    unsafe extern "C" {
+        // Provided by the mimalloc library linked for the global allocator.
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: mi_collect has no preconditions and is safe to call from any
+    // thread.
+    unsafe { mi_collect(true) };
+}
 
 // musl's memcpy implementation is slow on x86_64, so we use memcpy crate to
 // provide an optimized implementation.
@@ -30,6 +43,10 @@ pub fn underhill_main() -> anyhow::Result<()> {
         "underhill-init" => underhill_init::main(),
         "underhill-crash" => underhill_crash::main(),
         "underhill-dump" => underhill_dump::main(),
-        _ => underhill_core::main(),
+        _ => {
+            #[cfg(not(feature = "mem-profile-tracing"))]
+            underhill_core::set_allocator_collect_hook(collect_mimalloc);
+            underhill_core::main()
+        }
     }
 }

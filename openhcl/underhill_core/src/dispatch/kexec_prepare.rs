@@ -171,6 +171,9 @@ fn stage_and_load(
     let initrd_file =
         stage_file(&initrd, "openhcl-kexec-initrd").context("failed to stage servicing initrd")?;
     drop(initrd);
+    // The allocator keeps freed memory; return the extraction copies to the
+    // kernel, which needs it for its own copies of the staged files.
+    crate::collect_allocator();
     // The bootstrap builds the command line and device tree; kexec only
     // provides the boot parameters they are linked into.
     memory.enter(staging_memory::Phase::Load);

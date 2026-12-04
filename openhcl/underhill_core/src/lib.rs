@@ -140,6 +140,23 @@ fn new_underhill_remote_console_cfg(
     }
 }
 
+static ALLOCATOR_COLLECT_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Registers a function that gives the allocator's freed memory back to the
+/// kernel. Call it before [`main`]; the worker processes [`main`] starts run
+/// the same entry point, so they register it too.
+pub fn set_allocator_collect_hook(hook: fn()) {
+    let _ = ALLOCATOR_COLLECT_HOOK.set(hook);
+}
+
+/// Returns freed heap memory to the kernel before an operation that needs it,
+/// if the entry point registered a way to do so.
+pub(crate) fn collect_allocator() {
+    if let Some(hook) = ALLOCATOR_COLLECT_HOOK.get() {
+        hook();
+    }
+}
+
 pub fn main() -> anyhow::Result<()> {
     // Install a panic hook to prefix the current async task name before the
     // standard panic output.

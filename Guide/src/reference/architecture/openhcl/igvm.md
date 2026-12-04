@@ -232,7 +232,8 @@ Before stopping the VM, OpenHCL writes the direct or composite ELF and initrd in
 separate anonymous, RAM-backed memfds using `sparse_mmap::alloc_shared_memory`.
 To limit peak VTL2 memory, OpenHCL frees the received IGVM as soon as the
 payload is extracted, and each extracted part as soon as it is written to its
-memfd, so only the two memfds remain when the kernel reads them.
+memfd. It then has the allocator, which otherwise keeps freed memory, return it
+to the kernel, so only the two memfds remain when the kernel reads them.
 Owned `File` handles keep both descriptors alive through
 `kexec_sys::kexec_file_load` and close them automatically afterward, including
 on errors. No temporary filesystem paths are needed. The syscall passes an
