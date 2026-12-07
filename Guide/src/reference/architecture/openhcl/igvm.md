@@ -163,25 +163,31 @@ from the incoming image, so changes to the boot shim's kernel parameters, the
 static command line, or the device tree format take effect on kexec:
 
 1. On non-isolated x64 VMs, every boot shim keeps the host device tree pages
-   reserved, and OpenHCL does not zero them with the rest of the
-   configuration region. The first kexec therefore requires the running
+   reserved. OpenHCL then zeroes the rest of the configuration region but
+   keeps the host's SLIT, PPTT, and device tree pages, which the host reloads
+   in host-driven servicing. The first kexec therefore requires the running
    instance to have booted with such a boot shim, by cold boot or host
-   servicing.
-2. Before stopping the VM, OpenHCL builds a `KexecBootRecord` from its boot
+   servicing, and an older running instance leaves the next one without the
+   SLIT and PPTT.
+2. Before stopping the VM, OpenHCL writes the incoming image's measured
+   configuration page, including its product policy, where the next instance
+   reads it, as the host would reload it. After a kexec from an older instance
+   that did not, the next instance logs a warning and uses defaults.
+3. Before stopping the VM, OpenHCL builds a `KexecBootRecord` from its boot
    device tree: the configuration region, reserved region, boot shim log
    buffer, sidecar image area, persisted state region, the image range
    containing them, VTL2 memory, and both kexec sidecar regions. These stay
    in place, so the incoming image's fixed layout does not need to match.
-3. The bootstrap identity maps those regions and reads the host device tree,
+4. The bootstrap identity maps those regions and reads the host device tree,
    the incoming static and host command lines, and the persisted topology. It
    logs to the host serial port when one is configured, as a host-driven
    restart does, and validates VP indexes.
-4. It keeps every sidecar range from the persisted topology reserved, since
+5. It keeps every sidecar range from the persisted topology reserved, since
    VPs can still be halted in the previous sidecar, starts the fresh sidecar,
    and builds the command line and the device tree. The command line adds
    `OPENHCL_KEXEC_SERVICING=1` among its first parameters, because x64 Linux
    keeps only the first 2047 bytes.
-5. It rebuilds the e820 map, points kexec's boot parameters at the new command
+6. It rebuilds the e820 map, points kexec's boot parameters at the new command
    line, and adds the device tree to their setup data, keeping kexec's initrd,
    KHO, and RNG seed setup data.
 

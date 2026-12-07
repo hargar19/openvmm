@@ -167,6 +167,7 @@ fn stage_and_load(
     let kernel =
         stage_kernel(&payload, plan, &record).context("failed to stage servicing kernel")?;
     let initrd = std::mem::take(&mut payload.initrd);
+    let measured_config = std::mem::take(&mut payload.measured_config);
     drop(payload);
     let initrd_file =
         stage_file(&initrd, "openhcl-kexec-initrd").context("failed to stage servicing initrd")?;
@@ -174,6 +175,13 @@ fn stage_and_load(
     // The allocator keeps freed memory; return the extraction copies to the
     // kernel, which needs it for its own copies of the staged files.
     crate::collect_allocator();
+    // Host servicing reloads the measured config from the incoming IGVM, so
+    // write it while the VM still runs. Only the next boot reads it, and a
+    // host-driven restart reloads it, so a cancelled kexec leaves nothing
+    // stale in use.
+    crate::loader::vtl2_config::write_measured_config(&boot_dt.config_ranges, &measured_config)
+        .context("failed to write the incoming measured config")?;
+    drop(measured_config);
     // The bootstrap builds the command line and device tree; kexec only
     // provides the boot parameters they are linked into.
     memory.enter(staging_memory::Phase::Load);
@@ -523,6 +531,8 @@ struct Payload {
     bootstrap: Option<Vec<u8>>,
     /// The measured static command line page for the kexec boot shim.
     command_line: Option<Vec<u8>>,
+    /// The measured VTL2 config pages, which the next instance reads.
+    measured_config: Vec<u8>,
 }
 
 fn payload_range(base: u64, size: u64) -> Result<Range<u64>, ExtractError> {
@@ -772,6 +782,7 @@ fn extract_payload(data: &[u8]) -> Result<Payload, ExtractError> {
         sidecar,
         bootstrap,
         command_line,
+        measured_config: config_bytes,
     })
 }
 
@@ -1304,6 +1315,11 @@ mod tests {
     fn extracts_exact_payload_and_implicit_zero_page() {
         let fixture = Fixture::new(9);
         let mut directives = fixture.directives();
+        let IgvmDirectiveHeader::PageData { data: config, .. } =
+            page_mut(&mut directives, CONFIG_GPA).clone()
+        else {
+            unreachable!()
+        };
         directives.reverse();
         let payload = extract_payload(&fixture.serialize(directives)).unwrap();
         assert_eq!(payload.kernel, fixture.kernel);
@@ -1311,6 +1327,7 @@ mod tests {
         assert_eq!(payload.kernel.len(), PAGE_SIZE + 123);
         assert_eq!(payload.initrd.len(), PAGE_SIZE + 17);
         assert!(payload.sidecar.is_none());
+        assert_eq!(payload.measured_config, config);
     }
 
     #[test]

@@ -18,10 +18,13 @@ use inspect::Inspect;
 use loader_defs::paravisor::PARAVISOR_CONFIG_PPTT_PAGE_INDEX;
 use loader_defs::paravisor::PARAVISOR_CONFIG_SLIT_PAGE_INDEX;
 use loader_defs::paravisor::PARAVISOR_MEASURED_VTL2_CONFIG_PAGE_INDEX;
+use loader_defs::paravisor::PARAVISOR_MEASURED_VTL2_CONFIG_SIZE_PAGES;
 use loader_defs::paravisor::PARAVISOR_RESERVED_VTL2_SNP_CPUID_PAGE_INDEX;
 use loader_defs::paravisor::PARAVISOR_RESERVED_VTL2_SNP_CPUID_SIZE_PAGES;
 use loader_defs::paravisor::PARAVISOR_RESERVED_VTL2_SNP_SECRETS_PAGE_INDEX;
 use loader_defs::paravisor::PARAVISOR_RESERVED_VTL2_SNP_SECRETS_SIZE_PAGES;
+use loader_defs::paravisor::PARAVISOR_UNMEASURED_VTL2_CONFIG_REGION_BASE_INDEX;
+use loader_defs::paravisor::PARAVISOR_UNMEASURED_VTL2_CONFIG_REGION_PAGE_COUNT_MAX;
 #[cfg(feature = "product_policy")]
 use loader_defs::paravisor::PRODUCT_POLICY_INLINE_OFFSET;
 #[cfg(feature = "product_policy")]
@@ -183,8 +186,8 @@ impl<'a> Vtl2ParamsMap<'a> {
     }
 
     /// Do not zero `keep` on drop.
-    fn keeping(mut self, keep: MemoryRange) -> Self {
-        self.keep = Some(keep);
+    fn keeping(mut self, keep: Option<MemoryRange>) -> Self {
+        self.keep = keep;
         self
     }
 
@@ -454,14 +457,73 @@ pub fn take_host_ack_time(parsed: &ParsedBootDtInfo) -> anyhow::Result<Option<u6
     Ok(Some(time))
 }
 
-/// The host device tree pages at their fixed offset in the VTL2 config region.
-fn host_device_tree(config_ranges: &[MemoryRange]) -> MemoryRange {
+/// The host-provided SLIT, PPTT and device tree pages at the start of the
+/// VTL2 config region, if openhcl_boot kept the device tree.
+///
+/// Kexec bypasses the host, which reloads these pages for a host-driven
+/// restart, so they stay in place for the kexec boot shim and the next
+/// instance.
+fn host_config_to_keep(config_ranges: &[MemoryRange]) -> Option<MemoryRange> {
     use loader_defs::paravisor::PARAVISOR_CONFIG_DEVICE_TREE_PAGE_INDEX;
     use loader_defs::paravisor::PARAVISOR_CONFIG_DEVICE_TREE_SIZE_PAGES;
 
-    let start = config_ranges.first().map_or(0, |range| range.start())
-        + PARAVISOR_CONFIG_DEVICE_TREE_PAGE_INDEX * HV_PAGE_SIZE;
-    MemoryRange::new(start..start + PARAVISOR_CONFIG_DEVICE_TREE_SIZE_PAGES * HV_PAGE_SIZE)
+    const HOST_CONFIG_END: u64 = PARAVISOR_UNMEASURED_VTL2_CONFIG_REGION_BASE_INDEX
+        + PARAVISOR_UNMEASURED_VTL2_CONFIG_REGION_PAGE_COUNT_MAX;
+    // The device tree ends the host-provided pages, so they are all present
+    // exactly when openhcl_boot kept it.
+    const _: () = assert!(
+        PARAVISOR_CONFIG_DEVICE_TREE_PAGE_INDEX + PARAVISOR_CONFIG_DEVICE_TREE_SIZE_PAGES
+            == HOST_CONFIG_END
+    );
+
+    let base = config_ranges.first()?.start();
+    let host_config = MemoryRange::try_new(
+        base + PARAVISOR_UNMEASURED_VTL2_CONFIG_REGION_BASE_INDEX * HV_PAGE_SIZE
+            ..base + HOST_CONFIG_END * HV_PAGE_SIZE,
+    )
+    .ok()?;
+    config_ranges
+        .iter()
+        .any(|range| range.contains(&host_config))
+        .then_some(host_config)
+}
+
+/// The measured VTL2 config pages, at the offset [`read_vtl2_params`] reads
+/// them from.
+fn measured_config_pages(config_ranges: &[MemoryRange]) -> anyhow::Result<MemoryRange> {
+    let start = config_ranges
+        .first()
+        .context("no VTL2 config region")?
+        .start()
+        + PARAVISOR_MEASURED_VTL2_CONFIG_PAGE_INDEX * HV_PAGE_SIZE;
+    let pages = MemoryRange::try_new(
+        start..start + PARAVISOR_MEASURED_VTL2_CONFIG_SIZE_PAGES * HV_PAGE_SIZE,
+    )
+    .context("invalid measured config range")?;
+    anyhow::ensure!(
+        config_ranges.iter().any(|range| range.contains(&pages)),
+        "VTL2 config region does not contain the measured config pages {pages}"
+    );
+    Ok(pages)
+}
+
+/// Writes an incoming image's measured VTL2 config where the next instance
+/// reads it.
+///
+/// Host-driven servicing reloads it from the incoming IGVM; kexec bypasses
+/// the host, so the outgoing instance writes it instead.
+pub fn write_measured_config(config_ranges: &[MemoryRange], config: &[u8]) -> anyhow::Result<()> {
+    let pages = measured_config_pages(config_ranges)?;
+    anyhow::ensure!(
+        config.len() as u64 == pages.len(),
+        "measured config is {:#x} bytes, expected {:#x}",
+        config.len(),
+        pages.len()
+    );
+    let ranges = [pages];
+    Vtl2ParamsMap::new_writeable(&ranges)
+        .context("failed to map measured config pages")?
+        .write_at(0, config)
 }
 
 /// Reads the VTL 2 parameters from the config region and VTL2 reserved region,
@@ -469,11 +531,12 @@ fn host_device_tree(config_ranges: &[MemoryRange]) -> MemoryRange {
 pub fn read_vtl2_params(
     parsed_openhcl_boot: ParsedBootDtInfo,
 ) -> anyhow::Result<(RuntimeParameters, MeasuredVtl2Info)> {
-    // Keep the host device tree if openhcl_boot kept it, so a kexec boot shim
-    // can rebuild the boot environment from it as a host-driven restart would.
+    // Keep the host-provided pages if openhcl_boot kept the device tree, so a
+    // kexec boot shim and the next instance can read them as after a
+    // host-driven restart.
     let mapping = Vtl2ParamsMap::new(&parsed_openhcl_boot.config_ranges, true)
         .context("failed to map igvm parameters")?
-        .keeping(host_device_tree(&parsed_openhcl_boot.config_ranges));
+        .keeping(host_config_to_keep(&parsed_openhcl_boot.config_ranges));
 
     // For the various ACPI tables, read the header to see how big the table
     // is, then read the exact table.
@@ -603,15 +666,15 @@ pub fn read_vtl2_params(
         )
         .context("failed to read measured vtl2 config")?;
 
-    // After a kexec boot, the config pages have been zeroed by the previous
-    // instance's Vtl2ParamsMap drop (zero_on_drop), so the magic field will
-    // be 0. This is expected and we treat it as having no measured config.
-    // Any other non-matching magic indicates corruption and should still panic.
+    // The outgoing instance writes the incoming image's measured config
+    // before a kexec. One that predates this leaves the zeroed page, so fall
+    // back to defaults. Any other non-matching magic indicates corruption and
+    // should still panic.
     let kexec_servicing = crate::servicing::is_kexec_servicing_boot();
     let has_measured_config = if kexec_servicing && measured_config.magic == 0 {
-        tracing::debug!(
+        tracing::warn!(
             CVM_ALLOWED,
-            "measured vtl2 config magic is zero (kexec boot), using defaults"
+            "measured vtl2 config is missing after kexec, using defaults"
         );
         false
     } else {
@@ -692,5 +755,56 @@ mod inspect_helpers {
                 .iter()
                 .map(|region| (region, inspect::AsDebug(region))), // TODO ??
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_config_to_keep;
+    use super::measured_config_pages;
+    use hvdef::HV_PAGE_SIZE;
+    use loader_defs::paravisor::PARAVISOR_CONFIG_DEVICE_TREE_PAGE_INDEX;
+    use loader_defs::paravisor::PARAVISOR_CONFIG_DEVICE_TREE_SIZE_PAGES;
+    use loader_defs::paravisor::PARAVISOR_MEASURED_VTL2_CONFIG_PAGE_INDEX;
+    use loader_defs::paravisor::PARAVISOR_MEASURED_VTL2_CONFIG_SIZE_PAGES;
+    use memory_range::MemoryRange;
+    use test_with_tracing::test;
+
+    const BASE: u64 = 0xa00_0000;
+    const CONFIG: MemoryRange = MemoryRange::new(BASE..BASE + 0x16_9000);
+    const DEVICE_TREE: MemoryRange = MemoryRange::new(
+        BASE + PARAVISOR_CONFIG_DEVICE_TREE_PAGE_INDEX * HV_PAGE_SIZE
+            ..BASE
+                + (PARAVISOR_CONFIG_DEVICE_TREE_PAGE_INDEX
+                    + PARAVISOR_CONFIG_DEVICE_TREE_SIZE_PAGES)
+                    * HV_PAGE_SIZE,
+    );
+
+    #[test]
+    fn host_config_is_kept_with_the_device_tree() {
+        assert_eq!(
+            host_config_to_keep(&[CONFIG]),
+            Some(MemoryRange::new(BASE..DEVICE_TREE.end()))
+        );
+    }
+
+    #[test]
+    fn host_config_is_zeroed_when_the_device_tree_is_reclaimed() {
+        let ranges: Vec<_> = memory_range::subtract_ranges([CONFIG], [DEVICE_TREE]).collect();
+        assert_eq!(host_config_to_keep(&ranges), None);
+        assert_eq!(host_config_to_keep(&[]), None);
+    }
+
+    #[test]
+    fn measured_config_is_written_where_it_is_read() {
+        let start = BASE + PARAVISOR_MEASURED_VTL2_CONFIG_PAGE_INDEX * HV_PAGE_SIZE;
+        assert_eq!(
+            measured_config_pages(&[CONFIG]).unwrap(),
+            MemoryRange::new(
+                start..start + PARAVISOR_MEASURED_VTL2_CONFIG_SIZE_PAGES * HV_PAGE_SIZE
+            )
+        );
+        assert!(measured_config_pages(&[MemoryRange::new(BASE..start)]).is_err());
+        assert!(measured_config_pages(&[]).is_err());
     }
 }
